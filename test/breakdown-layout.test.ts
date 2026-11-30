@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -223,6 +223,9 @@ function findChromeBinary(): string | null {
   const fixed = [
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    // Prefer the direct Chrome ELF binary on Debian/Ubuntu over the /usr/bin/google-chrome
+    // shell wrapper, which forks `cat` subshells that can outlive the browser process.
+    '/opt/google/chrome/chrome',
     '/usr/bin/google-chrome',
     '/usr/bin/google-chrome-stable',
     '/usr/bin/chromium',
@@ -241,6 +244,163 @@ function findChromeBinary(): string | null {
     }
   }
   return null;
+}
+
+function killProcessTree(pid: number | undefined): void {
+  if (!pid) return;
+  try {
+    if (process.platform !== 'win32') {
+      process.kill(-pid, 'SIGKILL');
+    } else {
+      process.kill(pid, 'SIGKILL');
+    }
+  } catch {
+    // Process group already exited
+  }
+}
+
+interface ChromeDumpResult {
+  dom: string;
+  stderr: string;
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+}
+
+async function runChromeDumpOnce(
+  chrome: string,
+  htmlPath: string,
+  attemptDir: string,
+  timeoutMs: number
+): Promise<ChromeDumpResult> {
+  mkdirSync(attemptDir, { recursive: true });
+  const profileDir = join(attemptDir, 'profile');
+  const outPath = join(attemptDir, 'stdout.txt');
+  const errPath = join(attemptDir, 'stderr.txt');
+
+  // Strip D-Bus/display vars that cause Chromium's dbus client to stall on Linux CI runners
+  // and point XDG dirs inside attemptDir so Chrome never touches runner home directories.
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    XDG_CONFIG_HOME: join(attemptDir, 'xdg-config'),
+    XDG_CACHE_HOME: join(attemptDir, 'xdg-cache'),
+    XDG_DATA_HOME: join(attemptDir, 'xdg-data'),
+  };
+  delete env.DBUS_SESSION_BUS_ADDRESS;
+  delete env.DBUS_SYSTEM_BUS_ADDRESS;
+  delete env.DISPLAY;
+  delete env.WAYLAND_DISPLAY;
+
+  const args = [
+    '--headless=new',
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--disable-dev-shm-usage',
+    '--disable-gpu',
+    '--disable-software-rasterizer',
+    '--disable-crash-reporter',
+    '--disable-breakpad',
+    '--no-crash-upload',
+    '--disable-background-networking',
+    '--disable-component-update',
+    '--disable-default-apps',
+    '--disable-extensions',
+    '--disable-sync',
+    '--disable-background-timer-throttling',
+    '--disable-renderer-backgrounding',
+    '--disable-client-side-phishing-detection',
+    '--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider',
+    '--metrics-recording-only',
+    '--mute-audio',
+    '--no-default-browser-check',
+    '--no-first-run',
+    '--password-store=basic',
+    '--use-mock-keychain',
+    `--user-data-dir=${profileDir}`,
+    '--window-size=1440,1200',
+    '--dump-dom',
+    pathToFileURL(htmlPath).href,
+  ];
+
+  // Write stdout/stderr to files instead of pipes so a lingering descendant
+  // (e.g. chrome_crashpad_handler or a distro wrapper `cat`) cannot hold pipes open.
+  let outFd: number | null = null;
+  let errFd: number | null = null;
+  let child: ReturnType<typeof spawn>;
+  try {
+    outFd = openSync(outPath, 'w');
+    errFd = openSync(errPath, 'w');
+    child = spawn(chrome, args, {
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', outFd, errFd],
+      env,
+    });
+  } finally {
+    if (outFd !== null) closeSync(outFd);
+    if (errFd !== null) closeSync(errFd);
+  }
+
+  let timedOut = false;
+  let code: number | null = null;
+  let signal: NodeJS.Signals | null = null;
+
+  try {
+    await new Promise<void>((resolveDone, rejectDone) => {
+      const timer = setTimeout(() => {
+        timedOut = true;
+        killProcessTree(child.pid);
+        resolveDone();
+      }, timeoutMs);
+      timer.unref();
+
+      child.once('error', (err) => {
+        clearTimeout(timer);
+        rejectDone(err);
+      });
+      child.once('exit', (exitCode, exitSignal) => {
+        clearTimeout(timer);
+        code = exitCode;
+        signal = exitSignal;
+        resolveDone();
+      });
+    });
+
+    // If launched through a shell wrapper that streams stdout via a subshell `cat`,
+    // give it a brief window to flush before reaping the process group.
+    if (!timedOut && code === 0) {
+      for (let i = 0; i < 10; i++) {
+        const cur = existsSync(outPath) ? readFileSync(outPath, 'utf8') : '';
+        if (cur.includes('</pre>')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+  } finally {
+    killProcessTree(child.pid);
+  }
+
+  const dom = existsSync(outPath) ? readFileSync(outPath, 'utf8') : '';
+  const stderr = existsSync(errPath) ? readFileSync(errPath, 'utf8') : '';
+  return { dom, stderr, code, signal, timedOut };
+}
+
+async function dumpDomWithRetry(chrome: string, htmlPath: string, workDir: string): Promise<string> {
+  const maxAttempts = 2;
+  const timeoutMs = 25_000;
+  let last: ChromeDumpResult | null = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const res = await runChromeDumpOnce(chrome, htmlPath, join(workDir, `attempt-${attempt}`), timeoutMs);
+    if (!res.timedOut && res.code === 0 && res.dom.includes('<pre id="results">')) {
+      return res.dom;
+    }
+    last = res;
+    if (!res.timedOut) break;
+  }
+
+  const detail = last?.timedOut
+    ? `timed out after ${timeoutMs} ms (${maxAttempts} attempts)`
+    : `exit code=${String(last?.code)} signal=${String(last?.signal)}`;
+  assert.fail(`Headless Chrome failed (${detail})\n${(last?.stderr ?? '').slice(-1000)}`);
 }
 
 function resolveBrowserBundle(): string | null {
@@ -277,7 +437,7 @@ interface LayoutSample {
   opLabels: string[];
 }
 
-test('Breakdown tables never overlap or escape their container across widths and themes', (t) => {
+test('Breakdown tables never overlap or escape their container across widths and themes', async (t) => {
   const chrome = findChromeBinary();
   if (!chrome) {
     if (process.env.CI) {
@@ -300,7 +460,6 @@ test('Breakdown tables never overlap or escape their container across widths and
   const workDir = mkdtempSync(join(tmpdir(), 'pgprism-bd-layout-'));
 
   try {
-    const profileDir = join(workDir, 'profile');
     const htmlPath = join(workDir, 'harness.html');
 
     const html = `<!doctype html>
@@ -411,27 +570,7 @@ test('Breakdown tables never overlap or escape their container across widths and
 
     writeFileSync(htmlPath, html, 'utf8');
 
-    let dom: string;
-    try {
-      dom = execFileSync(
-        chrome,
-        [
-          '--headless=new',
-          '--disable-gpu',
-          '--no-sandbox',
-          '--disable-extensions',
-          '--no-first-run',
-          `--user-data-dir=${profileDir}`,
-          '--window-size=1440,1200',
-          '--dump-dom',
-          pathToFileURL(htmlPath).href,
-        ],
-        { encoding: 'utf8', timeout: 30_000, maxBuffer: 10 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] }
-      );
-    } catch (err) {
-      const stderr = (err as { stderr?: string }).stderr ?? '';
-      assert.fail(`Headless Chrome failed: ${(err as Error).message}\n${stderr.slice(-1000)}`);
-    }
+    const dom = await dumpDomWithRetry(chrome, htmlPath, workDir);
 
     const match = /<pre id="results">([\s\S]*?)<\/pre>/.exec(dom);
     assert.ok(match, 'Expected headless browser harness to populate #results');
