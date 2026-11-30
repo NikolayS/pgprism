@@ -14,15 +14,33 @@ interface BreakdownRow {
   tip: string;
 }
 
-function formatBreakableLabel(text: string): Array<Node | string> {
+export function formatBreakableLabel(text: string): Array<Node | string> {
   const parts = text.split(/([._])/);
   const out: Array<Node | string> = [];
+  let sawText = false;
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i]!;
     if (!part) continue;
     out.push(part);
-    if ((part === '.' || part === '_') && out.length > 1 && i < parts.length - 1 && parts[i + 1]) {
-      out.push(h('wbr'));
+    if (part === '.' || part === '_') {
+      if (!sawText) continue;
+      let nextNonEmpty = '';
+      let hasFollowingText = false;
+      for (let j = i + 1; j < parts.length; j++) {
+        const p = parts[j]!;
+        if (!p) continue;
+        if (!nextNonEmpty) nextNonEmpty = p;
+        if (p !== '.' && p !== '_') {
+          hasFollowingText = true;
+          break;
+        }
+      }
+      if (hasFollowingText && (part === '.' ? nextNonEmpty !== '.' : nextNonEmpty !== '.' && nextNonEmpty !== '_')) {
+        out.push(h('wbr'));
+        sawText = false;
+      }
+    } else {
+      sawText = true;
     }
   }
   return out;

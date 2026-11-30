@@ -4,9 +4,10 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { parsePlan } from '../src/parser';
 import { PGPRISM_CSS } from '../src/styles';
-import { renderBreakdownPanel } from '../src/ui/view-breakdown';
+import { formatBreakableLabel, renderBreakdownPanel } from '../src/ui/view-breakdown';
 
 const PARTITIONED_SCHEMA_PLAN = `Limit  (cost=2.27..10.14 rows=4 width=38) (actual time=3.431..6.871 rows=1209 loops=1)
   Buffers: shared hit=1192 read=14
@@ -42,6 +43,11 @@ const EXTREME_LONG_RELATION_PLAN = `Limit  (cost=2.27..10.14 rows=4 width=38) (a
               Buffers: shared hit=297 read=3
 Planning Time: 0.808 ms
 Execution Time: 6.979 ms`;
+
+const SINGLE_SECTION_PLAN = `Result  (cost=0.00..0.01 rows=1 width=4) (actual time=0.002..0.003 rows=1 loops=1)
+  Buffers: shared hit=1
+Planning Time: 0.050 ms
+Execution Time: 0.015 ms`;
 
 interface MiniNode {
   tagName: string;
@@ -88,6 +94,16 @@ function collectText(node: MiniNode): string {
   return node.children.map(collectText).join('');
 }
 
+function serializeWithWbr(parts: Array<Node | string>): string {
+  return parts
+    .map((p) => {
+      if (typeof p === 'string') return p;
+      const mn = p as unknown as MiniNode;
+      return mn.tagName === 'WBR' ? '<wbr>' : collectText(mn);
+    })
+    .join('');
+}
+
 function findAll(node: MiniNode, pred: (n: MiniNode) => boolean): MiniNode[] {
   const out: MiniNode[] = [];
   if (pred(node)) out.push(node);
@@ -95,7 +111,7 @@ function findAll(node: MiniNode, pred: (n: MiniNode) => boolean): MiniNode[] {
   return out;
 }
 
-test('renderBreakdownPanel wraps tables for containment and inserts <wbr> break points without altering text', () => {
+function withMiniDoc<T>(fn: () => T): T {
   const prevDoc = (globalThis as { document?: Document }).document;
   (globalThis as { document?: Document }).document = {
     createElement(tag: string) {
@@ -105,8 +121,48 @@ test('renderBreakdownPanel wraps tables for containment and inserts <wbr> break 
       return makeMiniNode('#text', txt);
     },
   } as unknown as Document;
-
   try {
+    return fn();
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as { document?: Document }).document;
+    else (globalThis as { document?: Document }).document = prevDoc;
+  }
+}
+
+test('formatBreakableLabel places <wbr> at delimiter boundaries across edge cases', () => {
+  withMiniDoc(() => {
+    const cases: Array<[string, string]> = [
+      ['entity_search.entity_names_g00000000_p0', 'entity_<wbr>search.<wbr>entity_<wbr>names_<wbr>g00000000_<wbr>p0'],
+      ['public.users', 'public.<wbr>users'],
+      ['Index Only Scan', 'Index Only Scan'],
+      ['_migrations', '_migrations'],
+      ['__private', '__private'],
+      ['.hidden', '.hidden'],
+      ['_tmp_stage.orders', '_tmp_<wbr>stage.<wbr>orders'],
+      ['events_', 'events_'],
+      ['schema.', 'schema.'],
+      ['app__events', 'app__<wbr>events'],
+      ['a..b', 'a..<wbr>b'],
+      ['schema._tbl', 'schema.<wbr>_tbl'],
+      ['', ''],
+      ['_', '_'],
+      ['.', '.'],
+      ['__', '__'],
+    ];
+
+    for (const [input, expected] of cases) {
+      const tokens = formatBreakableLabel(input);
+      assert.equal(serializeWithWbr(tokens), expected, `unexpected <wbr> placement for ${JSON.stringify(input)}`);
+      const plain = tokens
+        .map((t) => (typeof t === 'string' ? t : ''))
+        .join('');
+      assert.equal(plain, input, `textContent altered for ${JSON.stringify(input)}`);
+    }
+  });
+});
+
+test('renderBreakdownPanel wraps tables for containment and handles 2-section, 1-section, and empty breakdowns', () => {
+  withMiniDoc(() => {
     const parsed = parsePlan(PARTITIONED_SCHEMA_PLAN);
     const jumped: string[] = [];
     const panel = renderBreakdownPanel(parsed, (id) => jumped.push(id)) as unknown as MiniNode;
@@ -122,33 +178,40 @@ test('renderBreakdownPanel wraps tables for containment and inserts <wbr> break 
       assert.equal(w.children[0]!.className, 'pgp-bd-table');
     }
 
-    // Long schema-qualified identifiers get <wbr> opportunities while preserving exact textContent
     const relCol = cols[0]!;
     const relTitles = findAll(relCol, (n) => n.className === 'pgp-node-title');
     assert.equal(relTitles.length, 4);
     assert.equal(collectText(relTitles[0]!), 'entity_search.entity_names_g00000000_p0');
-    assert.ok(findAll(relTitles[0]!, (n) => n.tagName === 'WBR').length >= 4);
+    assert.equal(findAll(relTitles[0]!, (n) => n.tagName === 'WBR').length, 5);
 
-    // Plain operator labels without dots/underscores stay clean text nodes
     const opCol = cols[1]!;
     const opTitles = findAll(opCol, (n) => n.className === 'pgp-node-title');
     assert.equal(collectText(opTitles[0]!), 'Index Only Scan');
     assert.equal(findAll(opTitles[0]!, (n) => n.tagName === 'WBR').length, 0);
 
-    // Row tooltip includes full relation name and click jumps to hottest node
     const firstRelRow = findAll(relCol, (n) => n.tagName === 'TR')[1]!;
     assert.match(firstRelRow.getAttribute('title') ?? '', /entity_search\.entity_names_g00000000_p0/);
     for (const fn of firstRelRow.listeners.get('click') ?? []) fn();
     assert.equal(jumped.length, 1);
     assert.equal(jumped[0], parsed.byRelation[0]!.hottestNodeId);
-  } finally {
-    if (prevDoc === undefined) delete (globalThis as { document?: Document }).document;
-    else (globalThis as { document?: Document }).document = prevDoc;
-  }
+
+    // Single-section plan (no relation scans)
+    const singleParsed = parsePlan(SINGLE_SECTION_PLAN);
+    const singlePanel = renderBreakdownPanel(singleParsed, () => {}) as unknown as MiniNode;
+    assert.equal(findAll(singlePanel, (n) => n.className === 'pgp-bd-col').length, 1);
+    assert.equal(findAll(singlePanel, (n) => n.className === 'pgp-bd-table-wrap').length, 1);
+
+    // Empty breakdown (neither relations nor node types)
+    const emptyParsed = { ...singleParsed, byRelation: [], byNodeType: [] };
+    const emptyPanel = renderBreakdownPanel(emptyParsed, () => {}) as unknown as MiniNode;
+    assert.equal(findAll(emptyPanel, (n) => n.className === 'pgp-bd-col').length, 0);
+  });
 
   // Stylesheet invariants: flex wrap, zero-min containment, scroll wrapper, and identifier wrapping
-  assert.match(PGPRISM_CSS, /\.pgp-bd-grid\s*\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;/);
-  assert.match(PGPRISM_CSS, /\.pgp-bd-col\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/);
+  assert.match(PGPRISM_CSS, /\.pgp-bd-grid\s*\{[^}]*display:\s*flex;/);
+  assert.match(PGPRISM_CSS, /\.pgp-bd-grid\s*\{[^}]*flex-wrap:\s*wrap;/);
+  assert.match(PGPRISM_CSS, /\.pgp-bd-col\s*\{[^}]*min-width:\s*0;/);
+  assert.match(PGPRISM_CSS, /\.pgp-bd-col\s*\{[^}]*max-width:\s*100%;/);
   assert.match(PGPRISM_CSS, /\.pgp-bd-table-wrap\s*\{[^}]*overflow-x:\s*auto;/);
   assert.match(PGPRISM_CSS, /\.pgp-bd-table\s+td:first-child\s*\{[^}]*overflow-wrap:\s*anywhere;/);
 });
@@ -180,19 +243,35 @@ function findChromeBinary(): string | null {
   return null;
 }
 
+function resolveBrowserBundle(): string | null {
+  // Prefer the ephemeral bundle freshly built from src/ by scripts/test.mjs
+  const liveBundle = resolve('.tmp-tests/pgprism.iife.js');
+  if (existsSync(liveBundle)) return liveBundle;
+  const distBundle = resolve('dist/pgprism.iife.js');
+  if (existsSync(distBundle)) return distBundle;
+  return null;
+}
+
 interface LayoutSample {
   planName: string;
   theme: string;
   width: number;
+  rootWidth: number;
+  bdInnerWidth: number;
   colCount: number;
+  colWidths: number[];
   stacked: boolean;
   colOverlapX: number;
   colOverlapY: number;
   tableOverlapX: number;
   tableOverlapY: number;
-  wrapEscapesRoot: number[];
+  wrapEscapesBdInner: number[];
+  wrapEscapesCol: number[];
+  colScrollOverflows: number[];
   tableEscapesCol: number[];
   hScroll: number[];
+  wrapOverflowX: string[];
+  scrolledLeftAfterMax: number[];
   minFirstCellWidth: number;
   relLabels: string[];
   opLabels: string[];
@@ -201,22 +280,30 @@ interface LayoutSample {
 test('Breakdown tables never overlap or escape their container across widths and themes', (t) => {
   const chrome = findChromeBinary();
   if (!chrome) {
+    if (process.env.CI) {
+      assert.fail('Chrome/Chromium binary is required in CI for Breakdown layout verification');
+    }
     t.skip('No Chrome/Chromium binary available for real-browser layout verification');
     return;
   }
 
-  const bundlePath = resolve('dist/pgprism.iife.js');
-  if (!existsSync(bundlePath)) {
-    t.skip('dist/pgprism.iife.js not built yet');
+  const bundlePath = resolveBrowserBundle();
+  if (!bundlePath) {
+    if (process.env.CI) {
+      assert.fail('Browser bundle (.tmp-tests/pgprism.iife.js or dist/pgprism.iife.js) missing in CI');
+    }
+    t.skip('Browser bundle not built yet');
     return;
   }
 
   const bundleJs = readFileSync(bundlePath, 'utf8').replace(/<\/script>/gi, '<\\/script>');
   const workDir = mkdtempSync(join(tmpdir(), 'pgprism-bd-layout-'));
-  const profileDir = join(workDir, 'profile');
-  const htmlPath = join(workDir, 'harness.html');
 
-  const html = `<!doctype html>
+  try {
+    const profileDir = join(workDir, 'profile');
+    const htmlPath = join(workDir, 'harness.html');
+
+    const html = `<!doctype html>
 <html>
 <head>
   <meta charset="utf-8">
@@ -233,6 +320,7 @@ test('Breakdown tables never overlap or escape their container across widths and
     const plans = ${JSON.stringify([
       { name: 'partitioned', text: PARTITIONED_SCHEMA_PLAN },
       { name: 'extreme', text: EXTREME_LONG_RELATION_PLAN },
+      { name: 'single', text: SINGLE_SECTION_PLAN },
     ])};
     const themes = ['light', 'dark'];
     const widths = [375, 600, 640, 800, 960, 1020, 1280];
@@ -261,6 +349,12 @@ test('Breakdown tables never overlap or escape their container across widths and
         for (const width of widths) {
           wrap.style.width = width + 'px';
           const rootR = sr.querySelector('.pgp-root').getBoundingClientRect();
+          const bdEl = sr.querySelector('.pgp-breakdown');
+          const bdR = bdEl.getBoundingClientRect();
+          const bdStyle = getComputedStyle(bdEl);
+          const bdInnerRight = bdR.right - parseFloat(bdStyle.paddingRight);
+          const bdInnerWidth = Math.round((bdR.width - parseFloat(bdStyle.paddingLeft) - parseFloat(bdStyle.paddingRight)) * 10) / 10;
+
           const cols = Array.from(sr.querySelectorAll('.pgp-bd-col'));
           const wraps = Array.from(sr.querySelectorAll('.pgp-bd-table-wrap'));
           const tables = Array.from(sr.querySelectorAll('.pgp-bd-table'));
@@ -274,22 +368,38 @@ test('Breakdown tables never overlap or escape their container across widths and
           const firstCells = Array.from(sr.querySelectorAll('.pgp-bd-table tbody td:first-child'));
           const minFirstCellWidth = Math.round(Math.min(...firstCells.map((td) => td.getBoundingClientRect().width)) * 10) / 10;
 
+          const wrapOverflowX = wraps.map((w) => getComputedStyle(w).overflowX);
+          const hScroll = wraps.map((w) => Math.max(0, w.scrollWidth - w.clientWidth));
+          const scrolledLeftAfterMax = wraps.map((w) => {
+            w.scrollLeft = w.scrollWidth;
+            const pos = w.scrollLeft;
+            w.scrollLeft = 0;
+            return Math.round(pos * 10) / 10;
+          });
+
           out.push({
             planName: plan.name,
             theme,
             width,
+            rootWidth: Math.round(rootR.width * 10) / 10,
+            bdInnerWidth,
             colCount: cols.length,
+            colWidths: colRects.map((r) => Math.round(r.width * 10) / 10),
             stacked: colRects.length >= 2 && colRects[1].top >= colRects[0].bottom - 0.5,
             colOverlapX,
             colOverlapY,
             tableOverlapX,
             tableOverlapY,
-            wrapEscapesRoot: wrapRects.map((r) => Math.max(0, Math.round((r.right - rootR.right) * 10) / 10)),
+            wrapEscapesBdInner: wrapRects.map((r) => Math.max(0, Math.round((r.right - bdInnerRight) * 10) / 10)),
+            wrapEscapesCol: wrapRects.map((r, i) => Math.max(0, Math.round((r.right - colRects[i].right) * 10) / 10)),
+            colScrollOverflows: cols.map((c) => Math.max(0, c.scrollWidth - c.clientWidth)),
             tableEscapesCol: tblRects.map((r, i) => Math.max(0, Math.round((r.right - colRects[i].right) * 10) / 10)),
-            hScroll: wraps.map((w) => Math.max(0, w.scrollWidth - w.clientWidth)),
+            hScroll,
+            wrapOverflowX,
+            scrolledLeftAfterMax,
             minFirstCellWidth,
-            relLabels: Array.from(tables[0].querySelectorAll('tbody td:first-child')).map((td) => td.textContent),
-            opLabels: Array.from(tables[1].querySelectorAll('tbody td:first-child')).map((td) => td.textContent),
+            relLabels: tables.length >= 2 ? Array.from(tables[0].querySelectorAll('tbody td:first-child')).map((td) => td.textContent) : [],
+            opLabels: Array.from(tables[tables.length - 1].querySelectorAll('tbody td:first-child')).map((td) => td.textContent),
           });
         }
       }
@@ -299,24 +409,29 @@ test('Breakdown tables never overlap or escape their container across widths and
 </body>
 </html>`;
 
-  writeFileSync(htmlPath, html, 'utf8');
+    writeFileSync(htmlPath, html, 'utf8');
 
-  try {
-    const dom = execFileSync(
-      chrome,
-      [
-        '--headless=new',
-        '--disable-gpu',
-        '--no-sandbox',
-        '--disable-extensions',
-        '--no-first-run',
-        `--user-data-dir=${profileDir}`,
-        '--window-size=1440,1200',
-        '--dump-dom',
-        `file://${htmlPath}`,
-      ],
-      { encoding: 'utf8', maxBuffer: 10 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }
-    );
+    let dom: string;
+    try {
+      dom = execFileSync(
+        chrome,
+        [
+          '--headless=new',
+          '--disable-gpu',
+          '--no-sandbox',
+          '--disable-extensions',
+          '--no-first-run',
+          `--user-data-dir=${profileDir}`,
+          '--window-size=1440,1200',
+          '--dump-dom',
+          pathToFileURL(htmlPath).href,
+        ],
+        { encoding: 'utf8', timeout: 30_000, maxBuffer: 10 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+    } catch (err) {
+      const stderr = (err as { stderr?: string }).stderr ?? '';
+      assert.fail(`Headless Chrome failed: ${(err as Error).message}\n${stderr.slice(-1000)}`);
+    }
 
     const match = /<pre id="results">([\s\S]*?)<\/pre>/.exec(dom);
     assert.ok(match, 'Expected headless browser harness to populate #results');
@@ -326,11 +441,15 @@ test('Breakdown tables never overlap or escape their container across widths and
       .replace(/&gt;/g, '>')
       .replace(/&amp;/g, '&');
     const samples = JSON.parse(jsonText) as LayoutSample[];
-    assert.equal(samples.length, 28);
+    assert.equal(samples.length, 42);
 
     for (const s of samples) {
       const ctx = `${s.planName} (${s.theme}) @ ${s.width}px`;
-      assert.equal(s.colCount, 2, `${ctx}: expected 2 breakdown sections`);
+      const expectedCols = s.planName === 'single' ? 1 : 2;
+      const zeroArr = Array(expectedCols).fill(0);
+
+      assert.equal(s.colCount, expectedCols, `${ctx}: unexpected breakdown section count`);
+      assert.ok(s.rootWidth <= s.width + 0.5, `${ctx}: .pgp-root expanded past container (${s.rootWidth}px > ${s.width}px)`);
 
       // Zero 2D overlap between breakdown columns or tables
       assert.ok(
@@ -342,25 +461,67 @@ test('Breakdown tables never overlap or escape their container across widths and
         `${ctx}: breakdown tables overlapped (${s.tableOverlapX}x${s.tableOverlapY}px)`
       );
 
-      // Neither table wrapper may escape the root card
+      // Wrappers never escape .pgp-breakdown's inner padded box or their column
       assert.deepEqual(
-        s.wrapEscapesRoot.map((px) => (px <= 0.5 ? 0 : px)),
-        [0, 0],
-        `${ctx}: table wrapper escaped .pgp-root: ${JSON.stringify(s.wrapEscapesRoot)}`
+        s.wrapEscapesBdInner.map((px) => (px <= 0.5 ? 0 : px)),
+        zeroArr,
+        `${ctx}: table wrapper escaped .pgp-breakdown padding box: ${JSON.stringify(s.wrapEscapesBdInner)}`
       );
+      assert.deepEqual(
+        s.wrapEscapesCol.map((px) => (px <= 0.5 ? 0 : px)),
+        zeroArr,
+        `${ctx}: table wrapper escaped .pgp-bd-col: ${JSON.stringify(s.wrapEscapesCol)}`
+      );
+      assert.deepEqual(
+        s.colScrollOverflows.map((px) => (px <= 1 ? 0 : px)),
+        zeroArr,
+        `${ctx}: .pgp-bd-col itself overflowed: ${JSON.stringify(s.colScrollOverflows)}`
+      );
+
+      // Single-section breakdown fills the breakdown width cleanly
+      if (s.planName === 'single') {
+        assert.ok(
+          Math.abs(s.colWidths[0]! - s.bdInnerWidth) <= 1.5,
+          `${ctx}: single section did not fill container (${s.colWidths[0]}px vs ${s.bdInnerWidth}px)`
+        );
+      }
+
+      // Side-by-side vs stacked behavior
+      if (s.planName === 'partitioned') {
+        if (s.width >= 1280) {
+          assert.equal(s.stacked, false, `${ctx}: expected side-by-side layout at ${s.width}px`);
+        } else if (s.width <= 640) {
+          assert.equal(s.stacked, true, `${ctx}: expected stacked layout at ${s.width}px`);
+        }
+      } else if (s.planName === 'extreme') {
+        if (s.width <= 1020) {
+          assert.equal(s.stacked, true, `${ctx}: expected stacked layout for 83-char relation names at ${s.width}px`);
+        }
+      }
 
       // At >= 600px, tables fit inside their column with zero escape and zero horizontal scroll
       if (s.width >= 600) {
         assert.deepEqual(
           s.tableEscapesCol.map((px) => (px <= 0.5 ? 0 : px)),
-          [0, 0],
+          zeroArr,
           `${ctx}: table escaped its column: ${JSON.stringify(s.tableEscapesCol)}`
         );
         assert.deepEqual(
           s.hScroll.map((px) => (px <= 1 ? 0 : px)),
-          [0, 0],
+          zeroArr,
           `${ctx}: unexpected horizontal scroll at ${s.width}px: ${JSON.stringify(s.hScroll)}`
         );
+      } else {
+        // At narrow phone widths (< 600px), overflowing tables must scroll inside .pgp-bd-table-wrap (not clip)
+        for (let i = 0; i < s.colCount; i++) {
+          assert.equal(s.wrapOverflowX[i], 'auto', `${ctx}: wrapper[${i}] must allow horizontal scroll`);
+          if (s.hScroll[i]! > 1) {
+            assert.ok(
+              s.scrolledLeftAfterMax[i]! > 0,
+              `${ctx}: wrapper[${i}] reports hScroll=${s.hScroll[i]}px but failed to scroll horizontally`
+            );
+          }
+        }
       }
 
       // First column never crushed into unreadable narrow strips
@@ -370,13 +531,15 @@ test('Breakdown tables never overlap or escape their container across widths and
       if (s.planName === 'partitioned') {
         assert.ok(s.relLabels.includes('entity_search.entity_names_g00000000_p0'), `${ctx}: missing relation label`);
         assert.ok(s.opLabels.includes('Index Only Scan'), `${ctx}: missing operator label`);
-      } else {
+      } else if (s.planName === 'extreme') {
         assert.ok(
           s.relLabels.includes(
             'enterprise_analytics_prod.customer_verification_entity_names_generation_00000000_p0'
           ),
           `${ctx}: missing 83-char relation label`
         );
+      } else {
+        assert.ok(s.opLabels.includes('Result'), `${ctx}: missing Result operator label`);
       }
     }
   } finally {

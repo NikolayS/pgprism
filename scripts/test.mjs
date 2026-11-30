@@ -21,6 +21,18 @@ await build({
   outExtension: { '.js': '.mjs' },
 });
 
+// Build an ephemeral browser IIFE directly from src/ so browser layout tests
+// always exercise current sources even when npm test runs without npm run build.
+await build({
+  entryPoints: ['src/index.ts'],
+  bundle: true,
+  format: 'iife',
+  globalName: 'pgprism',
+  footer: { js: 'if(typeof globalThis!=="undefined")globalThis.PGPrism=pgprism;' },
+  target: ['es2020'],
+  outfile: join(tmpDir, 'pgprism.iife.js'),
+});
+
 const built = readdirSync(tmpDir)
   .filter((f) => f.endsWith('.mjs'))
   .map((f) => join(tmpDir, f));
