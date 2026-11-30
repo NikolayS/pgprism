@@ -236,7 +236,7 @@ test('bootstrapDocument & data-auto-attach work when document.currentScript is n
   const html = makeFakeEl('html');
   const body = makeFakeEl('body');
   const scriptEl = makeFakeEl('script', {
-    src: 'https://cdn.jsdelivr.net/npm/pgprism@0.1.0-beta.2/dist/pgprism.iife.js',
+    src: 'https://cdn.jsdelivr.net/npm/pgprism@0.1.0-beta.3/dist/pgprism.iife.js',
     async: '',
     'data-auto-attach': '',
     'data-mode': 'below',
