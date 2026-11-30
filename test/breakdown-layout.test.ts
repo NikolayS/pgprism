@@ -1,0 +1,548 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { parsePlan } from '../src/parser';
+import { PGPRISM_CSS } from '../src/styles';
+import { formatBreakableLabel, renderBreakdownPanel } from '../src/ui/view-breakdown';
+
+const PARTITIONED_SCHEMA_PLAN = `Limit  (cost=2.27..10.14 rows=4 width=38) (actual time=3.431..6.871 rows=1209 loops=1)
+  Buffers: shared hit=1192 read=14
+  I/O Timings: shared read=5.473
+  ->  Merge Append  (cost=2.27..10.14 rows=4 width=38) (actual time=3.430..6.754 rows=1209 loops=1)
+        Sort Key: n_1.normalized_name USING ~<~
+        Buffers: shared hit=1192 read=14
+        I/O Timings: shared read=5.473
+        ->  Index Only Scan using entity_names_g00000000_p0_fcl5_fwd_idx on entity_search.entity_names_g00000000_p0 n_1  (cost=0.56..2.79 rows=1 width=38) (actual time=0.805..1.753 rows=279 loops=1)
+              Heap Fetches: 0
+              Buffers: shared hit=275 read=3
+        ->  Index Only Scan using entity_names_g00000000_p1_fcl5_fwd_idx on entity_search.entity_names_g00000000_p1 n_2  (cost=0.56..2.78 rows=1 width=38) (actual time=1.400..1.652 rows=313 loops=1)
+              Heap Fetches: 0
+              Buffers: shared hit=312 read=4
+        ->  Index Only Scan using entity_names_g00000000_p2_fcl5_fwd_idx on entity_search.entity_names_g00000000_p2 n_3  (cost=0.56..2.79 rows=1 width=38) (actual time=0.650..1.646 rows=313 loops=1)
+              Heap Fetches: 0
+              Buffers: shared hit=308 read=4
+        ->  Index Only Scan using entity_names_g00000000_p3_fcl5_fwd_idx on entity_search.entity_names_g00000000_p3 n_4  (cost=0.56..1.69 rows=1 width=38) (actual time=0.574..1.474 rows=304 loops=1)
+              Heap Fetches: 0
+              Buffers: shared hit=297 read=3
+Planning Time: 0.808 ms
+Execution Time: 6.979 ms`;
+
+const EXTREME_LONG_RELATION_PLAN = `Limit  (cost=2.27..10.14 rows=4 width=38) (actual time=3.431..6.871 rows=1209 loops=1)
+  Buffers: shared hit=1192 read=14
+  ->  Merge Append  (cost=2.27..10.14 rows=4 width=38) (actual time=3.430..6.754 rows=1209 loops=1)
+        Buffers: shared hit=1192 read=14
+        ->  Index Only Scan using enterprise_analytics_idx_01 on enterprise_analytics_prod.customer_verification_entity_names_generation_00000000_p0 n_1  (cost=0.56..2.79 rows=1 width=38) (actual time=0.805..1.753 rows=279 loops=1)
+              Buffers: shared hit=275 read=3
+        ->  Parallel Bitmap Heap Scan on enterprise_analytics_prod.customer_verification_entity_names_generation_00000000_p1 n_2  (cost=0.56..2.78 rows=1 width=38) (actual time=1.400..1.652 rows=313 loops=1)
+              Buffers: shared hit=312 read=4
+        ->  Seq Scan on superlongunbrokenschemanamewithoutdelimiters.superlongunbrokentablename000000000000000000000000000000 n_3  (cost=0.56..1.69 rows=1 width=38) (actual time=0.574..1.474 rows=304 loops=1)
+              Buffers: shared hit=297 read=3
+Planning Time: 0.808 ms
+Execution Time: 6.979 ms`;
+
+const SINGLE_SECTION_PLAN = `Result  (cost=0.00..0.01 rows=1 width=4) (actual time=0.002..0.003 rows=1 loops=1)
+  Buffers: shared hit=1
+Planning Time: 0.050 ms
+Execution Time: 0.015 ms`;
+
+interface MiniNode {
+  tagName: string;
+  className: string;
+  attributes: Map<string, string>;
+  children: MiniNode[];
+  rawText: string;
+  listeners: Map<string, Array<() => void>>;
+  setAttribute(k: string, v: string): void;
+  getAttribute(k: string): string | null;
+  appendChild(ch: MiniNode): MiniNode;
+  addEventListener(type: string, fn: () => void): void;
+}
+
+function makeMiniNode(tagName: string, rawText = ''): MiniNode {
+  return {
+    tagName: tagName.toUpperCase(),
+    className: '',
+    attributes: new Map(),
+    children: [],
+    rawText,
+    listeners: new Map(),
+    setAttribute(k: string, v: string) {
+      this.attributes.set(k, v);
+      if (k === 'class') this.className = v;
+    },
+    getAttribute(k: string) {
+      return this.attributes.get(k) ?? null;
+    },
+    appendChild(ch: MiniNode) {
+      this.children.push(ch);
+      return ch;
+    },
+    addEventListener(type: string, fn: () => void) {
+      const arr = this.listeners.get(type) ?? [];
+      arr.push(fn);
+      this.listeners.set(type, arr);
+    },
+  };
+}
+
+function collectText(node: MiniNode): string {
+  if (node.tagName === '#TEXT') return node.rawText;
+  return node.children.map(collectText).join('');
+}
+
+function serializeWithWbr(parts: Array<Node | string>): string {
+  return parts
+    .map((p) => {
+      if (typeof p === 'string') return p;
+      const mn = p as unknown as MiniNode;
+      return mn.tagName === 'WBR' ? '<wbr>' : collectText(mn);
+    })
+    .join('');
+}
+
+function findAll(node: MiniNode, pred: (n: MiniNode) => boolean): MiniNode[] {
+  const out: MiniNode[] = [];
+  if (pred(node)) out.push(node);
+  for (const ch of node.children) out.push(...findAll(ch, pred));
+  return out;
+}
+
+function withMiniDoc<T>(fn: () => T): T {
+  const prevDoc = (globalThis as { document?: Document }).document;
+  (globalThis as { document?: Document }).document = {
+    createElement(tag: string) {
+      return makeMiniNode(tag);
+    },
+    createTextNode(txt: string) {
+      return makeMiniNode('#text', txt);
+    },
+  } as unknown as Document;
+  try {
+    return fn();
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as { document?: Document }).document;
+    else (globalThis as { document?: Document }).document = prevDoc;
+  }
+}
+
+test('formatBreakableLabel places <wbr> at delimiter boundaries across edge cases', () => {
+  withMiniDoc(() => {
+    const cases: Array<[string, string]> = [
+      ['entity_search.entity_names_g00000000_p0', 'entity_<wbr>search.<wbr>entity_<wbr>names_<wbr>g00000000_<wbr>p0'],
+      ['public.users', 'public.<wbr>users'],
+      ['Index Only Scan', 'Index Only Scan'],
+      ['_migrations', '_migrations'],
+      ['__private', '__private'],
+      ['.hidden', '.hidden'],
+      ['_tmp_stage.orders', '_tmp_<wbr>stage.<wbr>orders'],
+      ['events_', 'events_'],
+      ['schema.', 'schema.'],
+      ['app__events', 'app__<wbr>events'],
+      ['a..b', 'a..<wbr>b'],
+      ['schema._tbl', 'schema.<wbr>_tbl'],
+      ['', ''],
+      ['_', '_'],
+      ['.', '.'],
+      ['__', '__'],
+    ];
+
+    for (const [input, expected] of cases) {
+      const tokens = formatBreakableLabel(input);
+      assert.equal(serializeWithWbr(tokens), expected, `unexpected <wbr> placement for ${JSON.stringify(input)}`);
+      const plain = tokens
+        .map((t) => (typeof t === 'string' ? t : ''))
+        .join('');
+      assert.equal(plain, input, `textContent altered for ${JSON.stringify(input)}`);
+    }
+  });
+});
+
+test('renderBreakdownPanel wraps tables for containment and handles 2-section, 1-section, and empty breakdowns', () => {
+  withMiniDoc(() => {
+    const parsed = parsePlan(PARTITIONED_SCHEMA_PLAN);
+    const jumped: string[] = [];
+    const panel = renderBreakdownPanel(parsed, (id) => jumped.push(id)) as unknown as MiniNode;
+
+    assert.equal(panel.className, 'pgp-breakdown');
+    const cols = findAll(panel, (n) => n.className === 'pgp-bd-col');
+    assert.equal(cols.length, 2);
+
+    const wraps = findAll(panel, (n) => n.className === 'pgp-bd-table-wrap');
+    assert.equal(wraps.length, 2);
+    for (const w of wraps) {
+      assert.equal(w.children.length, 1);
+      assert.equal(w.children[0]!.className, 'pgp-bd-table');
+    }
+
+    const relCol = cols[0]!;
+    const relTitles = findAll(relCol, (n) => n.className === 'pgp-node-title');
+    assert.equal(relTitles.length, 4);
+    assert.equal(collectText(relTitles[0]!), 'entity_search.entity_names_g00000000_p0');
+    assert.equal(findAll(relTitles[0]!, (n) => n.tagName === 'WBR').length, 5);
+
+    const opCol = cols[1]!;
+    const opTitles = findAll(opCol, (n) => n.className === 'pgp-node-title');
+    assert.equal(collectText(opTitles[0]!), 'Index Only Scan');
+    assert.equal(findAll(opTitles[0]!, (n) => n.tagName === 'WBR').length, 0);
+
+    const firstRelRow = findAll(relCol, (n) => n.tagName === 'TR')[1]!;
+    assert.match(firstRelRow.getAttribute('title') ?? '', /entity_search\.entity_names_g00000000_p0/);
+    for (const fn of firstRelRow.listeners.get('click') ?? []) fn();
+    assert.equal(jumped.length, 1);
+    assert.equal(jumped[0], parsed.byRelation[0]!.hottestNodeId);
+
+    // Single-section plan (no relation scans)
+    const singleParsed = parsePlan(SINGLE_SECTION_PLAN);
+    const singlePanel = renderBreakdownPanel(singleParsed, () => {}) as unknown as MiniNode;
+    assert.equal(findAll(singlePanel, (n) => n.className === 'pgp-bd-col').length, 1);
+    assert.equal(findAll(singlePanel, (n) => n.className === 'pgp-bd-table-wrap').length, 1);
+
+    // Empty breakdown (neither relations nor node types)
+    const emptyParsed = { ...singleParsed, byRelation: [], byNodeType: [] };
+    const emptyPanel = renderBreakdownPanel(emptyParsed, () => {}) as unknown as MiniNode;
+    assert.equal(findAll(emptyPanel, (n) => n.className === 'pgp-bd-col').length, 0);
+  });
+
+  // Stylesheet invariants: flex wrap, zero-min containment, scroll wrapper, and identifier wrapping
+  assert.match(PGPRISM_CSS, /\.pgp-bd-grid\s*\{[^}]*display:\s*flex;/);
+  assert.match(PGPRISM_CSS, /\.pgp-bd-grid\s*\{[^}]*flex-wrap:\s*wrap;/);
+  assert.match(PGPRISM_CSS, /\.pgp-bd-col\s*\{[^}]*min-width:\s*0;/);
+  assert.match(PGPRISM_CSS, /\.pgp-bd-col\s*\{[^}]*max-width:\s*100%;/);
+  assert.match(PGPRISM_CSS, /\.pgp-bd-table-wrap\s*\{[^}]*overflow-x:\s*auto;/);
+  assert.match(PGPRISM_CSS, /\.pgp-bd-table\s+td:first-child\s*\{[^}]*overflow-wrap:\s*anywhere;/);
+});
+
+function findChromeBinary(): string | null {
+  const explicit = process.env.CHROME_PATH;
+  if (explicit && existsSync(explicit)) return explicit;
+
+  const fixed = [
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/snap/bin/chromium',
+  ];
+  for (const p of fixed) {
+    if (existsSync(p)) return p;
+  }
+
+  const pathDirs = (process.env.PATH ?? '').split(process.platform === 'win32' ? ';' : ':').filter(Boolean);
+  for (const dir of pathDirs) {
+    for (const bin of ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser']) {
+      const full = join(dir, bin);
+      if (existsSync(full)) return full;
+    }
+  }
+  return null;
+}
+
+function resolveBrowserBundle(): string | null {
+  // Prefer the ephemeral bundle freshly built from src/ by scripts/test.mjs
+  const liveBundle = resolve('.tmp-tests/pgprism.iife.js');
+  if (existsSync(liveBundle)) return liveBundle;
+  const distBundle = resolve('dist/pgprism.iife.js');
+  if (existsSync(distBundle)) return distBundle;
+  return null;
+}
+
+interface LayoutSample {
+  planName: string;
+  theme: string;
+  width: number;
+  rootWidth: number;
+  bdInnerWidth: number;
+  colCount: number;
+  colWidths: number[];
+  stacked: boolean;
+  colOverlapX: number;
+  colOverlapY: number;
+  tableOverlapX: number;
+  tableOverlapY: number;
+  wrapEscapesBdInner: number[];
+  wrapEscapesCol: number[];
+  colScrollOverflows: number[];
+  tableEscapesCol: number[];
+  hScroll: number[];
+  wrapOverflowX: string[];
+  scrolledLeftAfterMax: number[];
+  minFirstCellWidth: number;
+  relLabels: string[];
+  opLabels: string[];
+}
+
+test('Breakdown tables never overlap or escape their container across widths and themes', (t) => {
+  const chrome = findChromeBinary();
+  if (!chrome) {
+    if (process.env.CI) {
+      assert.fail('Chrome/Chromium binary is required in CI for Breakdown layout verification');
+    }
+    t.skip('No Chrome/Chromium binary available for real-browser layout verification');
+    return;
+  }
+
+  const bundlePath = resolveBrowserBundle();
+  if (!bundlePath) {
+    if (process.env.CI) {
+      assert.fail('Browser bundle (.tmp-tests/pgprism.iife.js or dist/pgprism.iife.js) missing in CI');
+    }
+    t.skip('Browser bundle not built yet');
+    return;
+  }
+
+  const bundleJs = readFileSync(bundlePath, 'utf8').replace(/<\/script>/gi, '<\\/script>');
+  const workDir = mkdtempSync(join(tmpdir(), 'pgprism-bd-layout-'));
+
+  try {
+    const profileDir = join(workDir, 'profile');
+    const htmlPath = join(workDir, 'harness.html');
+
+    const html = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { margin: 0; padding: 16px; background: #fff; font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif; }
+    #wrap { margin: 0 auto; }
+  </style>
+</head>
+<body>
+  <div id="wrap"></div>
+  <pre id="results"></pre>
+  <script>${bundleJs}</script>
+  <script>
+    const plans = ${JSON.stringify([
+      { name: 'partitioned', text: PARTITIONED_SCHEMA_PLAN },
+      { name: 'extreme', text: EXTREME_LONG_RELATION_PLAN },
+      { name: 'single', text: SINGLE_SECTION_PLAN },
+    ])};
+    const themes = ['light', 'dark'];
+    const widths = [375, 600, 640, 800, 960, 1020, 1280];
+    const wrap = document.getElementById('wrap');
+    const out = [];
+
+    function overlap2d(a, b) {
+      const ox = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+      const oy = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+      return [Math.round(ox * 10) / 10, Math.round(oy * 10) / 10];
+    }
+
+    for (const plan of plans) {
+      for (const theme of themes) {
+        wrap.innerHTML = '';
+        const el = document.createElement('pg-plan');
+        el.setAttribute('theme', theme);
+        el.setAttribute('metric', 'auto');
+        wrap.appendChild(el);
+        el.plan = plan.text;
+
+        const sr = el.shadowRoot;
+        const bdBtn = Array.from(sr.querySelectorAll('button')).find((b) => b.textContent.trim() === 'Breakdown');
+        bdBtn.click();
+
+        for (const width of widths) {
+          wrap.style.width = width + 'px';
+          const rootR = sr.querySelector('.pgp-root').getBoundingClientRect();
+          const bdEl = sr.querySelector('.pgp-breakdown');
+          const bdR = bdEl.getBoundingClientRect();
+          const bdStyle = getComputedStyle(bdEl);
+          const bdInnerRight = bdR.right - parseFloat(bdStyle.paddingRight);
+          const bdInnerWidth = Math.round((bdR.width - parseFloat(bdStyle.paddingLeft) - parseFloat(bdStyle.paddingRight)) * 10) / 10;
+
+          const cols = Array.from(sr.querySelectorAll('.pgp-bd-col'));
+          const wraps = Array.from(sr.querySelectorAll('.pgp-bd-table-wrap'));
+          const tables = Array.from(sr.querySelectorAll('.pgp-bd-table'));
+          const colRects = cols.map((c) => c.getBoundingClientRect());
+          const wrapRects = wraps.map((w) => w.getBoundingClientRect());
+          const tblRects = tables.map((tbl) => tbl.getBoundingClientRect());
+
+          const [colOverlapX, colOverlapY] = colRects.length >= 2 ? overlap2d(colRects[0], colRects[1]) : [0, 0];
+          const [tableOverlapX, tableOverlapY] = tblRects.length >= 2 ? overlap2d(tblRects[0], tblRects[1]) : [0, 0];
+
+          const firstCells = Array.from(sr.querySelectorAll('.pgp-bd-table tbody td:first-child'));
+          const minFirstCellWidth = Math.round(Math.min(...firstCells.map((td) => td.getBoundingClientRect().width)) * 10) / 10;
+
+          const wrapOverflowX = wraps.map((w) => getComputedStyle(w).overflowX);
+          const hScroll = wraps.map((w) => Math.max(0, w.scrollWidth - w.clientWidth));
+          const scrolledLeftAfterMax = wraps.map((w) => {
+            w.scrollLeft = w.scrollWidth;
+            const pos = w.scrollLeft;
+            w.scrollLeft = 0;
+            return Math.round(pos * 10) / 10;
+          });
+
+          out.push({
+            planName: plan.name,
+            theme,
+            width,
+            rootWidth: Math.round(rootR.width * 10) / 10,
+            bdInnerWidth,
+            colCount: cols.length,
+            colWidths: colRects.map((r) => Math.round(r.width * 10) / 10),
+            stacked: colRects.length >= 2 && colRects[1].top >= colRects[0].bottom - 0.5,
+            colOverlapX,
+            colOverlapY,
+            tableOverlapX,
+            tableOverlapY,
+            wrapEscapesBdInner: wrapRects.map((r) => Math.max(0, Math.round((r.right - bdInnerRight) * 10) / 10)),
+            wrapEscapesCol: wrapRects.map((r, i) => Math.max(0, Math.round((r.right - colRects[i].right) * 10) / 10)),
+            colScrollOverflows: cols.map((c) => Math.max(0, c.scrollWidth - c.clientWidth)),
+            tableEscapesCol: tblRects.map((r, i) => Math.max(0, Math.round((r.right - colRects[i].right) * 10) / 10)),
+            hScroll,
+            wrapOverflowX,
+            scrolledLeftAfterMax,
+            minFirstCellWidth,
+            relLabels: tables.length >= 2 ? Array.from(tables[0].querySelectorAll('tbody td:first-child')).map((td) => td.textContent) : [],
+            opLabels: Array.from(tables[tables.length - 1].querySelectorAll('tbody td:first-child')).map((td) => td.textContent),
+          });
+        }
+      }
+    }
+    document.getElementById('results').textContent = JSON.stringify(out);
+  </script>
+</body>
+</html>`;
+
+    writeFileSync(htmlPath, html, 'utf8');
+
+    let dom: string;
+    try {
+      dom = execFileSync(
+        chrome,
+        [
+          '--headless=new',
+          '--disable-gpu',
+          '--no-sandbox',
+          '--disable-extensions',
+          '--no-first-run',
+          `--user-data-dir=${profileDir}`,
+          '--window-size=1440,1200',
+          '--dump-dom',
+          pathToFileURL(htmlPath).href,
+        ],
+        { encoding: 'utf8', timeout: 30_000, maxBuffer: 10 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+    } catch (err) {
+      const stderr = (err as { stderr?: string }).stderr ?? '';
+      assert.fail(`Headless Chrome failed: ${(err as Error).message}\n${stderr.slice(-1000)}`);
+    }
+
+    const match = /<pre id="results">([\s\S]*?)<\/pre>/.exec(dom);
+    assert.ok(match, 'Expected headless browser harness to populate #results');
+    const jsonText = match[1]!
+      .replace(/&quot;/g, '"')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&amp;/g, '&');
+    const samples = JSON.parse(jsonText) as LayoutSample[];
+    assert.equal(samples.length, 42);
+
+    for (const s of samples) {
+      const ctx = `${s.planName} (${s.theme}) @ ${s.width}px`;
+      const expectedCols = s.planName === 'single' ? 1 : 2;
+      const zeroArr = Array(expectedCols).fill(0);
+
+      assert.equal(s.colCount, expectedCols, `${ctx}: unexpected breakdown section count`);
+      assert.ok(s.rootWidth <= s.width + 0.5, `${ctx}: .pgp-root expanded past container (${s.rootWidth}px > ${s.width}px)`);
+
+      // Zero 2D overlap between breakdown columns or tables
+      assert.ok(
+        s.colOverlapX <= 0.5 || s.colOverlapY <= 0.5,
+        `${ctx}: breakdown columns overlapped (${s.colOverlapX}x${s.colOverlapY}px)`
+      );
+      assert.ok(
+        s.tableOverlapX <= 0.5 || s.tableOverlapY <= 0.5,
+        `${ctx}: breakdown tables overlapped (${s.tableOverlapX}x${s.tableOverlapY}px)`
+      );
+
+      // Wrappers never escape .pgp-breakdown's inner padded box or their column
+      assert.deepEqual(
+        s.wrapEscapesBdInner.map((px) => (px <= 0.5 ? 0 : px)),
+        zeroArr,
+        `${ctx}: table wrapper escaped .pgp-breakdown padding box: ${JSON.stringify(s.wrapEscapesBdInner)}`
+      );
+      assert.deepEqual(
+        s.wrapEscapesCol.map((px) => (px <= 0.5 ? 0 : px)),
+        zeroArr,
+        `${ctx}: table wrapper escaped .pgp-bd-col: ${JSON.stringify(s.wrapEscapesCol)}`
+      );
+      assert.deepEqual(
+        s.colScrollOverflows.map((px) => (px <= 1 ? 0 : px)),
+        zeroArr,
+        `${ctx}: .pgp-bd-col itself overflowed: ${JSON.stringify(s.colScrollOverflows)}`
+      );
+
+      // Single-section breakdown fills the breakdown width cleanly
+      if (s.planName === 'single') {
+        assert.ok(
+          Math.abs(s.colWidths[0]! - s.bdInnerWidth) <= 1.5,
+          `${ctx}: single section did not fill container (${s.colWidths[0]}px vs ${s.bdInnerWidth}px)`
+        );
+      }
+
+      // Side-by-side vs stacked behavior
+      if (s.planName === 'partitioned') {
+        if (s.width >= 1280) {
+          assert.equal(s.stacked, false, `${ctx}: expected side-by-side layout at ${s.width}px`);
+        } else if (s.width <= 640) {
+          assert.equal(s.stacked, true, `${ctx}: expected stacked layout at ${s.width}px`);
+        }
+      } else if (s.planName === 'extreme') {
+        if (s.width <= 1020) {
+          assert.equal(s.stacked, true, `${ctx}: expected stacked layout for 83-char relation names at ${s.width}px`);
+        }
+      }
+
+      // At >= 600px, tables fit inside their column with zero escape and zero horizontal scroll
+      if (s.width >= 600) {
+        assert.deepEqual(
+          s.tableEscapesCol.map((px) => (px <= 0.5 ? 0 : px)),
+          zeroArr,
+          `${ctx}: table escaped its column: ${JSON.stringify(s.tableEscapesCol)}`
+        );
+        assert.deepEqual(
+          s.hScroll.map((px) => (px <= 1 ? 0 : px)),
+          zeroArr,
+          `${ctx}: unexpected horizontal scroll at ${s.width}px: ${JSON.stringify(s.hScroll)}`
+        );
+      } else {
+        // At narrow phone widths (< 600px), overflowing tables must scroll inside .pgp-bd-table-wrap (not clip)
+        for (let i = 0; i < s.colCount; i++) {
+          assert.equal(s.wrapOverflowX[i], 'auto', `${ctx}: wrapper[${i}] must allow horizontal scroll`);
+          if (s.hScroll[i]! > 1) {
+            assert.ok(
+              s.scrolledLeftAfterMax[i]! > 0,
+              `${ctx}: wrapper[${i}] reports hScroll=${s.hScroll[i]}px but failed to scroll horizontally`
+            );
+          }
+        }
+      }
+
+      // First column never crushed into unreadable narrow strips
+      assert.ok(s.minFirstCellWidth >= 115, `${ctx}: first column too narrow (${s.minFirstCellWidth}px)`);
+
+      // Exact full text preserved (no silent truncation / stray chars)
+      if (s.planName === 'partitioned') {
+        assert.ok(s.relLabels.includes('entity_search.entity_names_g00000000_p0'), `${ctx}: missing relation label`);
+        assert.ok(s.opLabels.includes('Index Only Scan'), `${ctx}: missing operator label`);
+      } else if (s.planName === 'extreme') {
+        assert.ok(
+          s.relLabels.includes(
+            'enterprise_analytics_prod.customer_verification_entity_names_generation_00000000_p0'
+          ),
+          `${ctx}: missing 83-char relation label`
+        );
+      } else {
+        assert.ok(s.opLabels.includes('Result'), `${ctx}: missing Result operator label`);
+      }
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});

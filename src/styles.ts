@@ -430,9 +430,14 @@ export const PGPRISM_CSS = `
   padding: 10px 16px 12px;
 }
 .pgp-bd-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 14px 20px;
+}
+.pgp-bd-col {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
 }
 .pgp-bd-title {
   font-size: 11px;
@@ -440,22 +445,32 @@ export const PGPRISM_CSS = `
   color: var(--pgp-ink-faint);
   margin-bottom: 6px;
 }
+.pgp-bd-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--pgp-line);
+}
 .pgp-bd-table {
   width: 100%;
   border-collapse: collapse;
   font-size: 11.5px;
-  border: 1px solid var(--pgp-line);
 }
 .pgp-bd-table th, .pgp-bd-table td {
   padding: 4px 8px;
   border-bottom: 1px solid var(--pgp-line);
   text-align: left;
+  vertical-align: top;
 }
 .pgp-bd-table th {
   background: var(--pgp-surface);
   color: var(--pgp-ink-faint);
   font-size: 10.5px;
   font-weight: 600;
+  white-space: nowrap;
+}
+.pgp-bd-table td:first-child {
+  overflow-wrap: anywhere;
+  min-width: 120px;
 }
 .pgp-bd-table th.num, .pgp-bd-table td.num {
   text-align: right;

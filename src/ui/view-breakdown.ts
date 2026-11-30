@@ -14,6 +14,38 @@ interface BreakdownRow {
   tip: string;
 }
 
+export function formatBreakableLabel(text: string): Array<Node | string> {
+  const parts = text.split(/([._])/);
+  const out: Array<Node | string> = [];
+  let sawText = false;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!;
+    if (!part) continue;
+    out.push(part);
+    if (part === '.' || part === '_') {
+      if (!sawText) continue;
+      let nextNonEmpty = '';
+      let hasFollowingText = false;
+      for (let j = i + 1; j < parts.length; j++) {
+        const p = parts[j]!;
+        if (!p) continue;
+        if (!nextNonEmpty) nextNonEmpty = p;
+        if (p !== '.' && p !== '_') {
+          hasFollowingText = true;
+          break;
+        }
+      }
+      if (hasFollowingText && (part === '.' ? nextNonEmpty !== '.' : nextNonEmpty !== '.' && nextNonEmpty !== '_')) {
+        out.push(h('wbr'));
+        sawText = false;
+      }
+    } else {
+      sawText = true;
+    }
+  }
+  return out;
+}
+
 function buildSection(
   title: string,
   colHeader: string,
@@ -37,7 +69,7 @@ function buildSection(
       const tr = h(
         'tr',
         { title: r.tip },
-        h('td', null, h('span', { className: 'pgp-node-title' }, r.label)),
+        h('td', null, h('span', { className: 'pgp-node-title' }, ...formatBreakableLabel(r.label))),
         h('td', { className: 'num' }, formatCompactCount(r.nodeCount)),
         h('td', { className: 'num' }, parsed.hasTiming ? `${formatMs(r.exclusiveTimeMs)} · ${r.pctTime.toFixed(0)}%` : '—'),
         h('td', { className: 'num' }, bufTxt)
@@ -52,21 +84,25 @@ function buildSection(
     { className: 'pgp-bd-col' },
     h('div', { className: 'pgp-bd-title' }, title),
     h(
-      'table',
-      { className: 'pgp-bd-table' },
+      'div',
+      { className: 'pgp-bd-table-wrap' },
       h(
-        'thead',
-        null,
+        'table',
+        { className: 'pgp-bd-table' },
         h(
-          'tr',
+          'thead',
           null,
-          h('th', null, colHeader),
-          h('th', { className: 'num' }, countHeader),
-          h('th', { className: 'num' }, 'Excl. time'),
-          h('th', { className: 'num' }, 'Buffers (hit %)')
-        )
-      ),
-      tbody
+          h(
+            'tr',
+            null,
+            h('th', null, colHeader),
+            h('th', { className: 'num' }, countHeader),
+            h('th', { className: 'num' }, 'Excl. time'),
+            h('th', { className: 'num' }, 'Buffers (hit %)')
+          )
+        ),
+        tbody
+      )
     )
   );
 }
