@@ -1435,10 +1435,22 @@ function computeMetrics(base: Omit<ParsedExplain, ComputedMetricFields>): Parsed
     Boolean(c.subplanName?.startsWith('CTE ')) &&
     executedCtes.has(c.subplanName!.slice(4));
 
-  const walkBottomUp = (node: PlanNode): number => {
+  // `procs`: number of processes in the parallel section (1 outside one). Under Gather /
+  // Gather Merge, PostgreSQL counts loops over all processes, and these processes run at the
+  // same time, so time * loops is time summed over processes, not elapsed. We divide by the
+  // number of processes that ran the node (at most `loops`: e.g. a Parallel Append member run
+  // by one worker). A parent cannot finish before its slowest child, so in a parallel section
+  // its time is at least that child's time.
+  const walkBottomUp = (node: PlanNode, procs = 1): number => {
+    const gather = isParallelGather(node);
     let childCount = 1;
     for (const c of node.plans) {
-      childCount += walkBottomUp(c);
+      const startsParallel =
+        gather && c.parentRelationship !== 'InitPlan' && c.parentRelationship !== 'SubPlan';
+      const childProcs = startsParallel
+        ? Math.max((c.actualLoops ?? 1) / Math.max(node.actualLoops ?? 1, 1), 1)
+        : procs;
+      childCount += walkBottomUp(c, childProcs);
     }
 
     const loops = node.actualLoops ?? 0;
@@ -1462,18 +1474,14 @@ function computeMetrics(base: Omit<ParsedExplain, ComputedMetricFields>): Parsed
     }
 
     // Inclusive & exclusive execution time
-    const gather = isParallelGather(node);
+    const divisor = Math.max(Math.min(procs, loops), 1);
     if (node.actualTotalTime !== undefined && loops > 0) {
-      node.inclusiveTimeMs = node.actualTotalTime * loops;
+      node.inclusiveTimeMs = (node.actualTotalTime * loops) / divisor;
       let childTimeSum = 0;
       for (const c of node.plans) {
         if (isLazyCteInitPlan(c)) continue;
-        if (gather && c.parallelAware) {
-          // Parallel workers run concurrently: wall-clock span is per-loop time, not summed across loops
-          childTimeSum += c.actualTotalTime ?? 0;
-        } else {
-          childTimeSum += c.inclusiveTimeMs;
-        }
+        childTimeSum += c.inclusiveTimeMs;
+        if (procs > 1) node.inclusiveTimeMs = Math.max(node.inclusiveTimeMs, c.inclusiveTimeMs);
       }
       node.exclusiveTimeMs = Math.max(0, node.inclusiveTimeMs - childTimeSum);
     } else {

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parsePlan } from '../src/parser';
+import type { PlanNode } from '../src/types';
 import { CORRELATED_SUBPLANS_PLAN, CTE_BITMAP_PLAN, MOVIES_SEQ_SCANS_PLAN } from './sample-plans-fixture';
 
 test('PG 15 JSON plan: legacy I/O timings, JIT, Memoize, Triggers, Settings, negative 64-bit Query ID', () => {
@@ -426,6 +427,85 @@ test('TEXT plans with a CTE, numbered and named SubPlans, a bitmap scan, and par
   assert.equal(parallel.plan.nodeType, 'Unique');
   assert.equal(parallel.executionTimeMs, 390.922);
   assert.equal(parallel.plan.totalBufferBlocks, 94380);
+});
+
+test('Parallel nodes under Gather / Gather Merge count elapsed time, not time summed over workers', () => {
+  const p = parsePlan(MOVIES_SEQ_SCANS_PLAN);
+  const all: PlanNode[] = [];
+  const walk = (n: PlanNode) => {
+    all.push(n);
+    n.plans.forEach(walk);
+  };
+  walk(p.plan);
+  const close = (a: number, b: number) => Math.abs(a - b) < 1e-6;
+
+  // Sort (loops=3) under Gather Merge: 35.118 ms per process, not 3 x 35.118 ms
+  const gatherMerge = all.find((n) => n.nodeType === 'Gather Merge');
+  assert.ok(gatherMerge);
+  const sort = gatherMerge.plans[0]!;
+  assert.equal(sort.nodeType, 'Sort');
+  assert.ok(close(sort.inclusiveTimeMs, 35.118), String(sort.inclusiveTimeMs));
+  assert.ok(close(sort.exclusiveTimeMs, 35.118 - 33.843), String(sort.exclusiveTimeMs));
+  assert.ok(close(gatherMerge.exclusiveTimeMs, 46.085 - 35.118), String(gatherMerge.exclusiveTimeMs));
+
+  // Deeper nodes in the parallel section too: Parallel Hash Join and its Parallel Hash
+  const hashJoin = all.find((n) => n.nodeType === 'Hash Join');
+  assert.ok(hashJoin);
+  assert.ok(close(hashJoin.inclusiveTimeMs, 252.147), String(hashJoin.inclusiveTimeMs));
+  assert.ok(close(hashJoin.exclusiveTimeMs, 252.147 - 105.239 - 33.116), String(hashJoin.exclusiveTimeMs));
+
+  // Rows stay totals over all processes
+  assert.ok(close(sort.totalActualRows, 1400.33 * 3));
+
+  // No node takes more time than the whole query
+  for (const n of all) assert.ok(n.inclusiveTimeMs <= p.executionTimeMs!, `${n.nodeType} ${n.inclusiveTimeMs}`);
+});
+
+test('Parallel Append: a member run by one worker keeps its time; the parent is not shorter than it', () => {
+  const node = (type: string, rel: string | undefined, total: number, loops: number, extra: object = {}) => ({
+    'Node Type': type,
+    ...(rel ? { 'Parent Relationship': rel } : {}),
+    'Startup Cost': 0,
+    'Total Cost': 100,
+    'Plan Rows': 10,
+    'Plan Width': 8,
+    'Actual Startup Time': 0.1,
+    'Actual Total Time': total,
+    'Actual Rows': 10,
+    'Actual Loops': loops,
+    ...extra,
+  });
+  // Append per-loop time is the average over 3 processes: (300 + 15 + 15) / 3 = 110
+  const plan = JSON.stringify([
+    {
+      Plan: node('Gather', undefined, 305, 1, {
+        'Parallel Aware': false,
+        'Workers Planned': 2,
+        'Workers Launched': 2,
+        Plans: [
+          node('Append', 'Outer', 110, 3, {
+            'Parallel Aware': true,
+            Plans: [
+              // non-partial member: one worker ran it once
+              node('Seq Scan', 'Member', 300, 1, { 'Parallel Aware': false, 'Relation Name': 'a', Alias: 'a' }),
+              // partial member: all 3 processes
+              node('Seq Scan', 'Member', 10, 3, { 'Parallel Aware': true, 'Relation Name': 'b', Alias: 'b' }),
+            ],
+          }),
+        ],
+      }),
+      'Execution Time': 306,
+    },
+  ]);
+  const p = parsePlan(plan);
+  const close = (x: number, y: number) => Math.abs(x - y) < 1e-6;
+  const append = p.plan.plans[0]!;
+  const [a, b] = append.plans;
+  assert.ok(close(a!.inclusiveTimeMs, 300), String(a!.inclusiveTimeMs));
+  assert.ok(close(b!.inclusiveTimeMs, 10), String(b!.inclusiveTimeMs));
+  assert.ok(close(append.inclusiveTimeMs, 300), String(append.inclusiveTimeMs));
+  assert.ok(close(append.exclusiveTimeMs, 0), String(append.exclusiveTimeMs));
+  assert.ok(close(p.plan.exclusiveTimeMs, 5), String(p.plan.exclusiveTimeMs));
 });
 
 test('Error handling for empty and malformed inputs', () => {
