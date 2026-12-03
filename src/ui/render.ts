@@ -275,7 +275,8 @@ function renderSummary(
   theme: 'dark' | 'light',
   breakdownExpanded: boolean,
   onToggleBreakdown: () => void,
-  onToggleTheme: () => void
+  onToggleTheme: () => void,
+  showThemeToggle: boolean
 ): HTMLElement {
   const stats = h('div', { className: 'pgp-stats' });
   const addStat = (label: string, val: string, sub?: string, tip?: string) => {
@@ -352,12 +353,15 @@ function renderSummary(
   );
   bdBtn.addEventListener('click', onToggleBreakdown);
 
-  const themeBtn = h(
-    'button',
-    { type: 'button', className: 'pgp-btn pgp-btn-sm' },
-    theme === 'dark' ? 'Light mode' : 'Dark mode'
-  );
-  themeBtn.addEventListener('click', onToggleTheme);
+  let themeBtn: HTMLElement | null = null;
+  if (showThemeToggle) {
+    themeBtn = h(
+      'button',
+      { type: 'button', className: 'pgp-btn pgp-btn-sm' },
+      theme === 'dark' ? 'Light mode' : 'Dark mode'
+    );
+    themeBtn.addEventListener('click', onToggleTheme);
+  }
 
   return h(
     'div',
@@ -570,7 +574,8 @@ export function renderPlan(
             explicitTheme = true;
             theme = theme === 'dark' ? 'light' : 'dark';
             paint();
-          }
+          },
+          currentOpts.showThemeToggle !== false
         )
       );
       const meta = renderMetaStrip(parsed);
