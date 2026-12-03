@@ -412,6 +412,46 @@ test('showThemeToggle: false hides the Light/Dark mode button; it is shown by de
   }
 });
 
+test('Buffers tile shows dirtied/written and the shared/local/temp split', () => {
+  const html = makeFakeEl('html', { 'data-theme': 'dark' });
+  const body = makeFakeEl('body');
+  html.appendChild(body);
+  const prevDoc = (globalThis as { document?: Document }).document;
+  (globalThis as { document?: Document }).document = {
+    documentElement: html,
+    body,
+    createElement: (tag: string) => makeFakeEl(tag),
+    createElementNS: (_ns: string, tag: string) => makeFakeEl(tag),
+    createTextNode: (txt: string) => makeFakeEl('#text', {}, txt),
+  } as unknown as Document;
+  const texts = (el: FakeEl): string[] =>
+    el.tagName === '#TEXT' ? [el.textContent] : el.children.flatMap((c) => texts(c));
+  const find = (el: FakeEl, pred: (e: FakeEl) => boolean): FakeEl | undefined =>
+    pred(el) ? el : el.children.map((c) => find(c, pred)).find(Boolean);
+  const plan = `Update on t  (cost=0.00..31.00 rows=0 width=0) (actual time=0.500..0.500 rows=0 loops=1)
+  Buffers: shared hit=100 read=28 dirtied=12 written=4, temp read=128 written=128
+  ->  Seq Scan on t  (cost=0.00..31.00 rows=550 width=10) (actual time=0.012..0.089 rows=550 loops=1)
+        Buffers: shared hit=100 read=28
+Execution Time: 0.600 ms`;
+  try {
+    const container = makeFakeEl('div');
+    body.appendChild(container);
+    const handle = renderPlan(container as unknown as HTMLElement, plan, { useShadow: false, injectStyles: false });
+    const tile = find(container, (e) => e.classList.contains('pgp-stat') && texts(e).includes('Buffers'));
+    assert.ok(tile, 'Buffers tile');
+    const tileText = texts(tile).join(' ');
+    assert.match(tileText, /128 KiB dirtied\/written/);
+    assert.equal(
+      tile.getAttribute('title'),
+      'Shared: hit 800 KiB, read 224 KiB, dirtied 96 KiB, written 32 KiB\nTemp: read 1 MiB, written 1 MiB'
+    );
+    handle.destroy();
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as { document?: Document }).document;
+    else (globalThis as { document?: Document }).document = prevDoc;
+  }
+});
+
 test('renderPlan exposes selectedNode, onStateChange, pgprism:state, setMetric, and getState', () => {
   const html = makeFakeEl('html', { 'data-theme': 'dark' });
   const body = makeFakeEl('body');

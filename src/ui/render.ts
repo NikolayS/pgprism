@@ -329,8 +329,23 @@ function renderSummary(
     const hitPct = sharedTotal > 0 ? `${((b.shared.hit / sharedTotal) * 100).toFixed(1)}% hit` : undefined;
     const totalIoBlks = sumBufferBlocks(b);
     const tempBlks = b.temp.read + b.temp.written;
-    const subBits = [hitPct, tempBlks > 0 ? `${formatBlocks(tempBlks)} temp` : undefined].filter(Boolean).join(' · ');
-    addStat('Buffers', formatBlocks(totalIoBlks), subBits || undefined);
+    const writeBlks = b.shared.dirtied + b.shared.written + b.local.dirtied + b.local.written;
+    const subBits = [
+      hitPct,
+      tempBlks > 0 ? `${formatBlocks(tempBlks)} temp` : undefined,
+      writeBlks > 0 ? `${formatBlocks(writeBlks)} dirtied/written` : undefined,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    // Same split as Joe's "Shared buffers" statistics, in the tile's tooltip
+    const split = (name: string, g: { hit?: number; read: number; dirtied?: number; written: number }) => {
+      const parts = (['hit', 'read', 'dirtied', 'written'] as const)
+        .filter((k) => (g[k] ?? 0) > 0)
+        .map((k) => `${k} ${formatBlocks(g[k] ?? 0)}`);
+      return parts.length > 0 ? `${name}: ${parts.join(', ')}` : undefined;
+    };
+    const tip = [split('Shared', b.shared), split('Local', b.local), split('Temp', b.temp)].filter(Boolean).join('\n');
+    addStat('Buffers', formatBlocks(totalIoBlks), subBits || undefined, tip || undefined);
   }
 
   const rowVal = parsed.isAnalyze
