@@ -543,11 +543,17 @@ export function renderPlan(
     const scroller = () => rootEl.querySelector('.pgp-main') as HTMLElement | null;
     const before = rowTop();
     const scrollBefore = scroller()?.scrollTop ?? 0;
+    const scrollLeftBefore = scroller()?.scrollLeft ?? 0;
     if (collapsed.has(id)) collapsed.delete(id);
     else collapsed.add(id);
     paint();
     const main = scroller();
-    if (main) main.scrollTop = scrollBefore;
+    if (main) {
+      main.scrollTop = scrollBefore;
+      main.scrollLeft = scrollLeftBefore;
+    }
+    // the clicked button was rebuilt: give keyboard focus back to the new one
+    (rootEl.querySelector(`[data-node-id="${id}"] .pgp-fold-btn`) as HTMLElement | null)?.focus?.({ preventScroll: true });
     const after = rowTop();
     if (before === undefined || after === undefined) return;
     if (main && after !== before) main.scrollTop += after - before;

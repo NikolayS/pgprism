@@ -738,7 +738,7 @@ test('Collapsing or expanding a node keeps the clicked row in place (page scroll
       return Math.round((row(sr, name).getBoundingClientRect().top - before) * 10) / 10;
     }
     try {
-      // Page scroll: target row near the bottom of the window
+      // Page scroll (guard): target row near the bottom of the window
       let sr = mount(null);
       window.scrollBy(0, row(sr, 's25').getBoundingClientRect().top - 900);
       out.pageCollapse = clickFold(sr, 's25');
@@ -761,7 +761,9 @@ test('Collapsing or expanding a node keeps the clicked row in place (page scroll
     const dom = await dumpDomWithRetry(chrome, htmlPath, workDir);
     const m = /<pre id="results">([\s\S]*?)<\/pre>/.exec(dom);
     assert.ok(m, 'results block missing');
-    const res = JSON.parse(m[1]!.replace(/&quot;/g, '"').replace(/&amp;/g, '&')) as Record<string, number | string>;
+    const res = JSON.parse(
+      m[1]!.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+    ) as Record<string, number | string>;
     assert.equal(res.error, undefined, String(res.error));
     assert.ok((res.boxScrollTop as number) > 100, `box did not scroll: ${JSON.stringify(res)}`);
     for (const k of ['pageCollapse', 'pageExpand', 'boxCollapse', 'boxExpand']) {
