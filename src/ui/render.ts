@@ -541,6 +541,30 @@ export function renderPlan(
     paint();
   };
 
+  // Collapse/expand rebuilds the view; keep the clicked row at the same place on screen (#6).
+  const toggleCollapseKeepingRow = (id: string) => {
+    const rowTop = () => rootEl.querySelector(`[data-node-id="${id}"]`)?.getBoundingClientRect?.().top;
+    const scroller = () => rootEl.querySelector('.pgp-main') as HTMLElement | null;
+    const before = rowTop();
+    const scrollBefore = scroller()?.scrollTop ?? 0;
+    const scrollLeftBefore = scroller()?.scrollLeft ?? 0;
+    if (collapsed.has(id)) collapsed.delete(id);
+    else collapsed.add(id);
+    paint();
+    const main = scroller();
+    if (main) {
+      main.scrollTop = scrollBefore;
+      main.scrollLeft = scrollLeftBefore;
+    }
+    // the clicked button was rebuilt: give keyboard focus back to the new one
+    (rootEl.querySelector(`[data-node-id="${id}"] .pgp-fold-btn`) as HTMLElement | null)?.focus?.({ preventScroll: true });
+    const after = rowTop();
+    if (before === undefined || after === undefined) return;
+    if (main && after !== before) main.scrollTop += after - before;
+    const shift = (rowTop() ?? before) - before;
+    if (shift !== 0 && typeof window !== 'undefined') window.scrollBy(0, shift);
+  };
+
   const jumpToNode = (id: string) => {
     if (view === 'text' || view === 'json') view = 'table';
     const targetNode = findNode(parsed.plan, id);
@@ -771,11 +795,7 @@ export function renderPlan(
           hotOnly,
           hideUnused,
           onSelect: (id) => selectNode(id === selectedId ? null : id),
-          onToggleCollapse: (id) => {
-            if (collapsed.has(id)) collapsed.delete(id);
-            else collapsed.add(id);
-            paint();
-          },
+          onToggleCollapse: toggleCollapseKeepingRow,
         })
       );
     } else if (view === 'tree') {
@@ -788,11 +808,7 @@ export function renderPlan(
           hotOnly,
           hideUnused,
           onSelect: (id) => selectNode(id === selectedId ? null : id),
-          onToggleCollapse: (id) => {
-            if (collapsed.has(id)) collapsed.delete(id);
-            else collapsed.add(id);
-            paint();
-          },
+          onToggleCollapse: toggleCollapseKeepingRow,
         })
       );
     } else if (view === 'flame') {
