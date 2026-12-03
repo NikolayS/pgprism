@@ -368,6 +368,50 @@ test('auto theme detection reads computed background luminance, prefers-color-sc
   }
 });
 
+test('showThemeToggle: false hides the Light/Dark mode button; it is shown by default', () => {
+  const html = makeFakeEl('html', { 'data-theme': 'dark' });
+  const body = makeFakeEl('body');
+  html.appendChild(body);
+  const prevDoc = (globalThis as { document?: Document }).document;
+  (globalThis as { document?: Document }).document = {
+    documentElement: html,
+    body,
+    createElement: (tag: string) => makeFakeEl(tag),
+    createElementNS: (_ns: string, tag: string) => makeFakeEl(tag),
+    createTextNode: (txt: string) => makeFakeEl('#text', {}, txt),
+  } as unknown as Document;
+  const texts = (el: FakeEl): string[] =>
+    el.tagName === '#TEXT' ? [el.textContent] : el.children.flatMap((c) => texts(c));
+  const plan = `Seq Scan on users  (cost=0.00..31.00 rows=550 width=32) (actual time=0.012..0.089 rows=550 loops=1)
+  Buffers: shared hit=12`;
+  const mount = (opts: { showThemeToggle?: boolean }) => {
+    const container = makeFakeEl('div');
+    body.appendChild(container);
+    const handle = renderPlan(container as unknown as HTMLElement, plan, { useShadow: false, injectStyles: false, ...opts });
+    return { container, handle };
+  };
+  try {
+    const shown = mount({});
+    assert.ok(texts(shown.container).includes('Light mode'));
+    const hidden = mount({ showThemeToggle: false });
+    const hiddenTexts = texts(hidden.container);
+    assert.ok(hiddenTexts.includes('Breakdown'), 'header still rendered');
+    assert.ok(!hiddenTexts.includes('Light mode') && !hiddenTexts.includes('Dark mode'));
+    // the host can still switch the theme
+    const root = (el: FakeEl): FakeEl | undefined =>
+      el.classList.contains('pgp-root') ? el : el.children.map(root).find(Boolean);
+    assert.equal(root(hidden.container)?.getAttribute('data-theme'), 'dark');
+    hidden.handle.update(plan, { theme: 'light' });
+    assert.equal(root(hidden.container)?.getAttribute('data-theme'), 'light');
+    assert.ok(!texts(hidden.container).includes('Dark mode'));
+    shown.handle.destroy();
+    hidden.handle.destroy();
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as { document?: Document }).document;
+    else (globalThis as { document?: Document }).document = prevDoc;
+  }
+});
+
 test('renderPlan exposes selectedNode, onStateChange, pgprism:state, setMetric, and getState', () => {
   const html = makeFakeEl('html', { 'data-theme': 'dark' });
   const body = makeFakeEl('body');

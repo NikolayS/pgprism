@@ -107,6 +107,8 @@ handle.update(nextPlan);
 handle.destroy();
 ```
 
+When the host page owns the theme, hide the built-in Light/Dark mode button: pass `{ theme, showThemeToggle: false }`, or use `<pg-plan theme="dark" theme-toggle="false">` (only the value `false` hides it). To follow the host's theme, change the `theme` attribute, or call `handle.update(plan, { theme })` (this also resets the selected node and collapsed rows).
+
 For strict `style-src 'self'` CSP headers, load `dist/pgprism.css` and pass `{ injectStyles: false, useShadow: false }`. DOM rendering uses Shadow DOM `adoptedStyleSheets` and CSSOM properties with zero inline `style="..."` HTML attributes.
 
 ### Mode 4 — Standalone `jsonToText` translator

@@ -393,6 +393,8 @@ export interface RenderOptions {
   showDiagnostics?: boolean;
   showHeader?: boolean;
   showToolbar?: boolean;
+  /** Show the built-in Light/Dark mode button (default true). Set false when the host page owns the theme. */
+  showThemeToggle?: boolean;
   maxHeight?: string;
   styleNonce?: string;
   injectStyles?: boolean;
