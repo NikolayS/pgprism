@@ -685,3 +685,89 @@ test('Breakdown tables never overlap or escape their container across widths and
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('Collapsing or expanding a node keeps the clicked row in place (page scroll and max-height scroll)', async (t) => {
+  const chrome = findChromeBinary();
+  const bundlePath = resolveBrowserBundle();
+  if (!chrome || !bundlePath) {
+    if (process.env.CI) assert.fail('Chrome and the browser bundle are required in CI');
+    t.skip('No Chrome/Chromium or browser bundle available');
+    return;
+  }
+  // Append with 30 Subquery Scan -> Seq Scan pairs: 61 rows, enough to scroll
+  const lines = ['Append  (cost=0.00..90.00 rows=30 width=4) (actual time=0.010..1.000 rows=30 loops=1)'];
+  for (let i = 1; i <= 30; i++) {
+    lines.push(`  ->  Subquery Scan on s${i}  (cost=0.00..3.00 rows=1 width=4) (actual time=0.010..0.030 rows=1 loops=1)`);
+    lines.push(`        ->  Seq Scan on t${i}  (cost=0.00..3.00 rows=1 width=4) (actual time=0.010..0.020 rows=1 loops=1)`);
+  }
+  lines.push('Planning Time: 0.100 ms', 'Execution Time: 1.100 ms');
+  const bundleJs = readFileSync(bundlePath, 'utf8').replace(/<\/script>/gi, '<\\/script>');
+  const workDir = mkdtempSync(join(tmpdir(), 'pgprism-collapse-'));
+  try {
+    const htmlPath = join(workDir, 'harness.html');
+    writeFileSync(
+      htmlPath,
+      `<!doctype html>
+<html><head><meta charset="utf-8"><style>body { margin: 0; } #top { height: 1500px; } #bottom { height: 400px; }</style></head>
+<body>
+  <div id="top"></div>
+  <div id="wrap" style="width: 1100px"></div>
+  <div id="bottom"></div>
+  <pre id="results"></pre>
+  <script>${bundleJs}</script>
+  <script>
+    const planText = ${JSON.stringify(lines.join('\n'))};
+    const wrap = document.getElementById('wrap');
+    const out = {};
+    function mount(maxHeight) {
+      wrap.innerHTML = '';
+      window.scrollTo(0, 0);
+      const el = document.createElement('pg-plan');
+      el.setAttribute('theme', 'light');
+      if (maxHeight) el.setAttribute('max-height', maxHeight);
+      wrap.appendChild(el);
+      el.plan = planText;
+      return el.shadowRoot;
+    }
+    function row(sr, name) {
+      return Array.from(sr.querySelectorAll('[data-node-id]')).find((r) => r.textContent.includes(name));
+    }
+    function clickFold(sr, name) {
+      const before = row(sr, name).getBoundingClientRect().top;
+      row(sr, name).querySelector('button[aria-label$="subtree"]').click();
+      return Math.round((row(sr, name).getBoundingClientRect().top - before) * 10) / 10;
+    }
+    try {
+      // Page scroll: target row near the bottom of the window
+      let sr = mount(null);
+      window.scrollBy(0, row(sr, 's25').getBoundingClientRect().top - 900);
+      out.pageCollapse = clickFold(sr, 's25');
+      out.pageExpand = clickFold(sr, 's25');
+      // max-height: the table scrolls inside its own box (as in Postgres.ai Console)
+      sr = mount('400px');
+      const main = sr.querySelector('.pgp-main');
+      window.scrollBy(0, main.getBoundingClientRect().top - 100);
+      main.scrollTop += row(sr, 's20').getBoundingClientRect().top - main.getBoundingClientRect().top - 200;
+      out.boxScrollTop = main.scrollTop;
+      out.boxCollapse = clickFold(sr, 's20');
+      out.boxExpand = clickFold(sr, 's20');
+    } catch (e) {
+      out.error = String(e && e.stack || e);
+    }
+    document.getElementById('results').textContent = JSON.stringify(out);
+  </script>
+</body></html>`
+    );
+    const dom = await dumpDomWithRetry(chrome, htmlPath, workDir);
+    const m = /<pre id="results">([\s\S]*?)<\/pre>/.exec(dom);
+    assert.ok(m, 'results block missing');
+    const res = JSON.parse(m[1]!.replace(/&quot;/g, '"').replace(/&amp;/g, '&')) as Record<string, number | string>;
+    assert.equal(res.error, undefined, String(res.error));
+    assert.ok((res.boxScrollTop as number) > 100, `box did not scroll: ${JSON.stringify(res)}`);
+    for (const k of ['pageCollapse', 'pageExpand', 'boxCollapse', 'boxExpand']) {
+      assert.ok(Math.abs(res[k] as number) < 1, `${k}: row moved ${res[k]} px (${JSON.stringify(res)})`);
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
