@@ -5,7 +5,7 @@ const BaseElement: typeof HTMLElement =
   typeof HTMLElement !== 'undefined' ? HTMLElement : (class {} as typeof HTMLElement);
 
 export class PgPlanElement extends BaseElement {
-  static observedAttributes = ['plan', 'view', 'theme', 'metric', 'node', 'diagnostics', 'max-height', 'theme-toggle'];
+  static observedAttributes = ['plan', 'view', 'theme', 'metric', 'node', 'diagnostics', 'max-height', 'theme-toggle', 'diagnostics-expanded'];
 
   private _plan: string | unknown = null;
   private _handle: PlanHandle | null = null;
@@ -81,6 +81,7 @@ export class PgPlanElement extends BaseElement {
       selectedNode: nodeAttr || undefined,
       showDiagnostics: diagAttr === 'false' ? false : true,
       showThemeToggle: this.getAttribute('theme-toggle') !== 'false',
+      expandDiagnostics: this.getAttribute('diagnostics-expanded') === 'true',
       maxHeight,
       useShadow: true,
     };
