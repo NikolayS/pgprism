@@ -811,12 +811,13 @@ test('Embedded in a host that scrolls an inner element: clicks in the viewer do 
     const sc = document.getElementById('sc');
     const wrap = document.getElementById('wrap');
     const out = {};
-    function mount() {
+    // maxHeight 1200px: the collapsed table (31 rows) is shorter than the box, so the box shrinks
+    function mount(maxHeight) {
       wrap.innerHTML = '';
       sc.scrollTop = 0;
       const el = document.createElement('pg-plan');
       el.setAttribute('theme', 'light');
-      el.setAttribute('max-height', '400px');
+      el.setAttribute('max-height', maxHeight);
       wrap.appendChild(el);
       el.plan = planText;
       return el.shadowRoot;
@@ -827,14 +828,15 @@ test('Embedded in a host that scrolls an inner element: clicks in the viewer do 
     const moved = (before) => Math.round((wrap.getBoundingClientRect().top - before) * 10) / 10;
     try {
       // "Collapse all" at the bottom of the host page: the table gets much shorter
-      let sr = mount();
+      let sr = mount('1200px');
+      out.boxHeight = sr.querySelector('.pgp-main').getBoundingClientRect().height;
       toBottom();
       let before = wrap.getBoundingClientRect().top;
       button(sr, 'Collapse all').click();
       out.collapseAll = moved(before);
       // Fold the last row with the table box scrolled to its end: the box cannot make up the
       // shift, so the host scroller has to (mid-page, so it has room)
-      sr = mount();
+      sr = mount('400px');
       sc.scrollTop = 400;
       const main = sr.querySelector('.pgp-main');
       main.scrollTop = main.scrollHeight;
@@ -842,7 +844,7 @@ test('Embedded in a host that scrolls an inner element: clicks in the viewer do 
       row(sr, 's30').querySelector('button[aria-label$="subtree"]').click();
       out.foldRow = Math.round((row(sr, 's30').getBoundingClientRect().top - r0) * 10) / 10;
       // Switching to a shorter view at the bottom of the host page
-      sr = mount();
+      sr = mount('1200px');
       button(sr, 'Collapse all').click();
       button(sr, 'Table').click();
       toBottom();
@@ -864,6 +866,7 @@ test('Embedded in a host that scrolls an inner element: clicks in the viewer do 
       m[1]!.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
     ) as Record<string, number | string>;
     assert.equal(res.error, undefined, String(res.error));
+    assert.ok((res.boxHeight as number) > 1100, `table box not at max-height: ${JSON.stringify(res)}`);
     for (const k of ['collapseAll', 'foldRow', 'switchView']) {
       assert.ok(Math.abs(res[k] as number) < 1, `${k}: moved ${res[k]} px (${JSON.stringify(res)})`);
     }
