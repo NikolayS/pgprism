@@ -475,6 +475,8 @@ export function renderPlan(
   let theme: 'dark' | 'light' = resolveInitialTheme(container, options.theme);
   let explicitTheme = options.theme === 'dark' || options.theme === 'light';
   let view: ViewMode = options.view ?? 'table';
+  // Tallest the plan area has been for this plan; it never shrinks below it (see paint).
+  let mainMinHeight = 0;
   let metric: MetricMode = resolveMetric(parsed, options.metric);
   let selectedId: string | null =
     options.selectedNode && findNode(parsed.plan, options.selectedNode) ? options.selectedNode : null;
@@ -556,6 +558,22 @@ export function renderPlan(
     paint();
   };
 
+  // The nearest scrolling ancestor, also across a shadow root: a host page may scroll an inner
+  // element (the Postgres.ai Console does), not the window.
+  const hostScroller = (): Element | null => {
+    if (typeof getComputedStyle === 'undefined') return null;
+    let el: Element | null = rootEl;
+    while (el) {
+      const parent: Element | null =
+        el.parentElement ?? ((el.getRootNode?.() as ShadowRoot | undefined)?.host ?? null);
+      if (!parent) break;
+      const oy = getComputedStyle(parent).overflowY;
+      if ((oy === 'auto' || oy === 'scroll') && parent.scrollHeight > parent.clientHeight) return parent;
+      el = parent;
+    }
+    return typeof document !== 'undefined' ? document.scrollingElement : null;
+  };
+
   // Collapse/expand rebuilds the view; keep the clicked row at the same place on screen (#6).
   const toggleCollapseKeepingRow = (id: string) => {
     const rowTop = () => rootEl.querySelector(`[data-node-id="${id}"]`)?.getBoundingClientRect?.().top;
@@ -577,7 +595,7 @@ export function renderPlan(
     if (before === undefined || after === undefined) return;
     if (main && after !== before) main.scrollTop += after - before;
     const shift = (rowTop() ?? before) - before;
-    if (shift !== 0 && typeof window !== 'undefined') window.scrollBy(0, shift);
+    if (shift !== 0) hostScroller()?.scrollBy?.(0, shift);
   };
 
   const jumpToNode = (id: string) => {
@@ -591,7 +609,8 @@ export function renderPlan(
     paint();
     if (selectedId) {
       const target = rootEl.querySelector(`[data-node-id="${selectedId}"]`);
-      target?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      // instant: a smooth scroll runs on after the rebuild and reads as the page jumping
+      target?.scrollIntoView({ block: 'nearest' });
     }
   };
 
@@ -775,7 +794,7 @@ export function renderPlan(
           paint();
           const re = rootEl.querySelector('.pgp-input') as HTMLInputElement | null;
           if (re) {
-            re.focus();
+            re.focus({ preventScroll: true });
             re.setSelectionRange(pos, pos);
           }
         });
@@ -853,6 +872,13 @@ export function renderPlan(
       );
     }
     rootEl.appendChild(workspace);
+    // With maxHeight (embedded), a shorter view (Collapse all, Flame, a filter) would shrink the
+    // page; near the bottom of the host page its scroller then jumps. Keep the plan area as tall
+    // as it has been for this plan. Without maxHeight it could be thousands of px: not held.
+    if (currentOpts.maxHeight) {
+      if (mainMinHeight && main.style) main.style.minHeight = `${mainMinHeight}px`;
+      mainMinHeight = Math.max(mainMinHeight, main.offsetHeight || 0);
+    }
   };
 
   paint();
@@ -868,6 +894,7 @@ export function renderPlan(
     update(nextPlan: string | unknown, nextOptions?: RenderOptions) {
       parsed = parsePlan(nextPlan);
       diagnostics = diagnosePlan(parsed);
+      mainMinHeight = 0;
       if (nextOptions) {
         currentOpts = { ...currentOpts, ...nextOptions };
         if (nextOptions.view) view = nextOptions.view;
