@@ -843,13 +843,12 @@ test('Embedded in a host that scrolls an inner element: clicks in the viewer do 
       const r0 = row(sr, 's30').getBoundingClientRect().top;
       row(sr, 's30').querySelector('button[aria-label$="subtree"]').click();
       out.foldRow = Math.round((row(sr, 's30').getBoundingClientRect().top - r0) * 10) / 10;
-      // Switching to a shorter view at the bottom of the host page
+      // Flame (61 rows, fills the box) -> the collapsed table (31 rows) at the bottom of the host page
       sr = mount('1200px');
       button(sr, 'Collapse all').click();
-      button(sr, 'Table').click();
+      button(sr, 'Flame').click();
       toBottom();
       before = wrap.getBoundingClientRect().top;
-      button(sr, 'Flame').click();
       button(sr, 'Table').click();
       out.switchView = moved(before);
     } catch (e) {
