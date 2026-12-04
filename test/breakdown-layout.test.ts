@@ -773,3 +773,101 @@ test('Collapsing or expanding a node keeps the clicked row in place (page scroll
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('Embedded in a host that scrolls an inner element: clicks in the viewer do not move the page', async (t) => {
+  const chrome = findChromeBinary();
+  const bundlePath = resolveBrowserBundle();
+  if (!chrome || !bundlePath) {
+    if (process.env.CI) assert.fail('Chrome and the browser bundle are required in CI');
+    t.skip('No Chrome/Chromium or browser bundle available');
+    return;
+  }
+  // Same 61-row plan as above
+  const lines = ['Append  (cost=0.00..90.00 rows=30 width=4) (actual time=0.010..1.000 rows=30 loops=1)'];
+  for (let i = 1; i <= 30; i++) {
+    lines.push(`  ->  Subquery Scan on s${i}  (cost=0.00..3.00 rows=1 width=4) (actual time=0.010..0.030 rows=1 loops=1)`);
+    lines.push(`        ->  Seq Scan on t${i}  (cost=0.00..3.00 rows=1 width=4) (actual time=0.010..0.020 rows=1 loops=1)`);
+  }
+  lines.push('Planning Time: 0.100 ms', 'Execution Time: 1.100 ms');
+  const bundleJs = readFileSync(bundlePath, 'utf8').replace(/<\/script>/gi, '<\\/script>');
+  const workDir = mkdtempSync(join(tmpdir(), 'pgprism-embed-'));
+  try {
+    const htmlPath = join(workDir, 'harness.html');
+    // Like the Postgres.ai Console: the page scrolls inside #sc, not the window; the viewer has max-height.
+    writeFileSync(
+      htmlPath,
+      `<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  #sc { height: 700px; overflow: auto; }
+  #top { height: 600px; } #bottom { height: 600px; }
+</style></head>
+<body>
+  <div id="sc"><div id="top"></div><div id="wrap" style="width: 1100px"></div><div id="bottom"></div></div>
+  <pre id="results"></pre>
+  <script>${bundleJs}</script>
+  <script>
+    const planText = ${JSON.stringify(lines.join('\n'))};
+    const sc = document.getElementById('sc');
+    const wrap = document.getElementById('wrap');
+    const out = {};
+    function mount() {
+      wrap.innerHTML = '';
+      sc.scrollTop = 0;
+      const el = document.createElement('pg-plan');
+      el.setAttribute('theme', 'light');
+      el.setAttribute('max-height', '400px');
+      wrap.appendChild(el);
+      el.plan = planText;
+      return el.shadowRoot;
+    }
+    const button = (sr, text) => Array.from(sr.querySelectorAll('button')).find((b) => b.textContent.trim() === text);
+    const row = (sr, name) => Array.from(sr.querySelectorAll('[data-node-id]')).find((r) => r.textContent.includes(name));
+    const toBottom = () => { sc.scrollTop = sc.scrollHeight; };
+    const moved = (before) => Math.round((wrap.getBoundingClientRect().top - before) * 10) / 10;
+    try {
+      // "Collapse all" at the bottom of the host page: the table gets much shorter
+      let sr = mount();
+      toBottom();
+      let before = wrap.getBoundingClientRect().top;
+      button(sr, 'Collapse all').click();
+      out.collapseAll = moved(before);
+      // Fold the last row with the table box scrolled to its end: the box cannot make up the
+      // shift, so the host scroller has to (mid-page, so it has room)
+      sr = mount();
+      sc.scrollTop = 400;
+      const main = sr.querySelector('.pgp-main');
+      main.scrollTop = main.scrollHeight;
+      const r0 = row(sr, 's30').getBoundingClientRect().top;
+      row(sr, 's30').querySelector('button[aria-label$="subtree"]').click();
+      out.foldRow = Math.round((row(sr, 's30').getBoundingClientRect().top - r0) * 10) / 10;
+      // Switching to a shorter view at the bottom of the host page
+      sr = mount();
+      button(sr, 'Collapse all').click();
+      button(sr, 'Table').click();
+      toBottom();
+      before = wrap.getBoundingClientRect().top;
+      button(sr, 'Flame').click();
+      button(sr, 'Table').click();
+      out.switchView = moved(before);
+    } catch (e) {
+      out.error = String(e && e.stack || e);
+    }
+    document.getElementById('results').textContent = JSON.stringify(out);
+  </script>
+</body></html>`
+    );
+    const dom = await dumpDomWithRetry(chrome, htmlPath, workDir);
+    const m = /<pre id="results">([\s\S]*?)<\/pre>/.exec(dom);
+    assert.ok(m, 'results block missing');
+    const res = JSON.parse(
+      m[1]!.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+    ) as Record<string, number | string>;
+    assert.equal(res.error, undefined, String(res.error));
+    for (const k of ['collapseAll', 'foldRow', 'switchView']) {
+      assert.ok(Math.abs(res[k] as number) < 1, `${k}: moved ${res[k]} px (${JSON.stringify(res)})`);
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
