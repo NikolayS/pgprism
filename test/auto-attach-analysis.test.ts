@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   analyzePlan,
+  diagnosePlan,
   formatForLLM,
   isLikelyExplainPlan,
   jsonToText,
+  parsePlan,
   renderPlan,
   type PlanState,
 } from '../src/index';
@@ -406,6 +408,50 @@ test('showThemeToggle: false hides the Light/Dark mode button; it is shown by de
     assert.ok(!texts(hidden.container).includes('Dark mode'));
     shown.handle.destroy();
     hidden.handle.destroy();
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as { document?: Document }).document;
+    else (globalThis as { document?: Document }).document = prevDoc;
+  }
+});
+
+test('expandDiagnostics opens the Diagnostics list when the plan has findings', () => {
+  const html = makeFakeEl('html', { 'data-theme': 'dark' });
+  const body = makeFakeEl('body');
+  html.appendChild(body);
+  const prevDoc = (globalThis as { document?: Document }).document;
+  (globalThis as { document?: Document }).document = {
+    documentElement: html,
+    body,
+    createElement: (tag: string) => makeFakeEl(tag),
+    createElementNS: (_ns: string, tag: string) => makeFakeEl(tag),
+    createTextNode: (txt: string) => makeFakeEl('#text', {}, txt),
+  } as unknown as Document;
+  const texts = (el: FakeEl): string[] =>
+    el.tagName === '#TEXT' ? [el.textContent] : el.children.flatMap((c) => texts(c));
+  const hasList = (el: FakeEl): boolean =>
+    el.classList.contains('pgp-diag-list') || el.children.some(hasList);
+  const clean = `Seq Scan on users  (cost=0.00..31.00 rows=550 width=32) (actual time=0.012..0.089 rows=550 loops=1)
+  Buffers: shared hit=12`;
+  const mount = (plan: string, opts: { expandDiagnostics?: boolean }) => {
+    const container = makeFakeEl('div');
+    body.appendChild(container);
+    const handle = renderPlan(container as unknown as HTMLElement, plan, { useShadow: false, injectStyles: false, ...opts });
+    return { container, handle };
+  };
+  try {
+    assert.ok(diagnosePlan(parsePlan(CORRELATED_SUBPLANS_PLAN)).length > 0, 'fixture has findings');
+    const byDefault = mount(CORRELATED_SUBPLANS_PLAN, {});
+    assert.ok(!hasList(byDefault.container), 'collapsed by default');
+    assert.ok(texts(byDefault.container).includes('Show'));
+    const open = mount(CORRELATED_SUBPLANS_PLAN, { expandDiagnostics: true });
+    assert.ok(hasList(open.container), 'list shown');
+    assert.ok(texts(open.container).includes('Hide'));
+    // a new plan keeps the host's choice
+    open.handle.update(CORRELATED_SUBPLANS_PLAN, {});
+    assert.ok(hasList(open.container), 'still open after update');
+    const none = mount(clean, { expandDiagnostics: true });
+    assert.ok(!hasList(none.container) && texts(none.container).includes('Diagnostics: no issues flagged'));
+    for (const m of [byDefault, open, none]) m.handle.destroy();
   } finally {
     if (prevDoc === undefined) delete (globalThis as { document?: Document }).document;
     else (globalThis as { document?: Document }).document = prevDoc;

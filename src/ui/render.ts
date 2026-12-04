@@ -478,7 +478,7 @@ export function renderPlan(
   let metric: MetricMode = resolveMetric(parsed, options.metric);
   let selectedId: string | null =
     options.selectedNode && findNode(parsed.plan, options.selectedNode) ? options.selectedNode : null;
-  let diagExpanded = false;
+  let diagExpanded = options.expandDiagnostics === true;
   let breakdownExpanded = false;
   let hotOnly = false;
   let hideUnused = false;
@@ -880,7 +880,7 @@ export function renderPlan(
       collapsed.clear();
       const nextSel = nextOptions?.selectedNode ?? null;
       selectedId = nextSel && findNode(parsed.plan, nextSel) ? nextSel : null;
-      diagExpanded = false;
+      diagExpanded = currentOpts.expandDiagnostics === true;
       breakdownExpanded = false;
       hideUnused = false;
       paint();
