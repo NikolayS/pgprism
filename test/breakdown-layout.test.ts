@@ -823,7 +823,8 @@ test('Embedded in a host that scrolls an inner element: clicks in the viewer do 
       return el.shadowRoot;
     }
     const button = (sr, text) => Array.from(sr.querySelectorAll('button')).find((b) => b.textContent.trim() === text);
-    const row = (sr, name) => Array.from(sr.querySelectorAll('[data-node-id]')).find((r) => r.textContent.includes(name));
+    // by label: a bare 's30' also matches the Append row's '1.00 ms30 / 30'
+    const row = (sr, name) => Array.from(sr.querySelectorAll('[data-node-id]')).find((r) => new RegExp('on ' + name + '(?![0-9])').test(r.textContent));
     const toBottom = () => { sc.scrollTop = sc.scrollHeight; };
     const moved = (before) => Math.round((wrap.getBoundingClientRect().top - before) * 10) / 10;
     try {
@@ -841,10 +842,8 @@ test('Embedded in a host that scrolls an inner element: clicks in the viewer do 
       const main = sr.querySelector('.pgp-main');
       main.scrollTop = main.scrollHeight;
       const r0 = row(sr, 's30').getBoundingClientRect().top;
-      out.foldDebug = { r0, sc0: sc.scrollTop, main0: main.scrollTop, mainH0: main.scrollHeight, rowText: row(sr, 's30').textContent.slice(0, 60) };
+      out.foldLabel = row(sr, 's30').textContent.slice(0, 40);
       row(sr, 's30').querySelector('button[aria-label$="subtree"]').click();
-      const main1 = sr.querySelector('.pgp-main');
-      Object.assign(out.foldDebug, { r1: row(sr, 's30').getBoundingClientRect().top, sc1: sc.scrollTop, main1: main1.scrollTop, mainH1: main1.scrollHeight, rows1: sr.querySelectorAll('[data-node-id]').length });
       out.foldRow = Math.round((row(sr, 's30').getBoundingClientRect().top - r0) * 10) / 10;
       // Flame (61 rows, fills the box) -> the collapsed table (31 rows) at the bottom of the host page
       sr = mount('1200px');
