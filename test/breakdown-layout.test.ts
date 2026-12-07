@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { parsePlan } from '../src/parser';
 import { PGPRISM_CSS } from '../src/styles';
 import { formatBreakableLabel, renderBreakdownPanel } from '../src/ui/view-breakdown';
+import { MOVIES_SEQ_SCANS_PLAN } from './sample-plans-fixture';
 
 const PARTITIONED_SCHEMA_PLAN = `Limit  (cost=2.27..10.14 rows=4 width=38) (actual time=3.431..6.871 rows=1209 loops=1)
   Buffers: shared hit=1192 read=14
@@ -808,18 +809,27 @@ test('Embedded in a host that scrolls an inner element: clicks in the viewer do 
   <script>${bundleJs}</script>
   <script>
     const planText = ${JSON.stringify(lines.join('\n'))};
+    const bigShrinkLines = ['Append  (cost=0.00..90.00 rows=10 width=4) (actual time=0.010..1.000 rows=10 loops=1)'];
+    for (let g = 1; g <= 10; g++) {
+      bigShrinkLines.push(\`  ->  Subquery Scan on g\${g}  (cost=0.00..9.00 rows=5 width=4) (actual time=0.010..0.090 rows=5 loops=1)\`);
+      for (let c = 1; c <= 5; c++) {
+        bigShrinkLines.push(\`        ->  Seq Scan on c\${g}_\${c}  (cost=0.00..1.50 rows=1 width=4) (actual time=0.010..0.015 rows=1 loops=1)\`);
+      }
+    }
+    bigShrinkLines.push('Planning Time: 0.100 ms', 'Execution Time: 1.100 ms');
+    const bigShrinkPlan = bigShrinkLines.join('\\n');
     const sc = document.getElementById('sc');
     const wrap = document.getElementById('wrap');
     const out = {};
-    // maxHeight 1200px: the collapsed table (31 rows) is shorter than the box, so the box shrinks
-    function mount(maxHeight) {
+    // maxHeight 1200px: the collapsed table is shorter than the box, so the box shrinks
+    function mount(maxHeight, text = planText) {
       wrap.innerHTML = '';
       sc.scrollTop = 0;
       const el = document.createElement('pg-plan');
       el.setAttribute('theme', 'light');
       el.setAttribute('max-height', maxHeight);
       wrap.appendChild(el);
-      el.plan = planText;
+      el.plan = text;
       return el.shadowRoot;
     }
     const button = (sr, text) => Array.from(sr.querySelectorAll('button')).find((b) => b.textContent.trim() === text);
@@ -828,13 +838,48 @@ test('Embedded in a host that scrolls an inner element: clicks in the viewer do 
     const toBottom = () => { sc.scrollTop = sc.scrollHeight; };
     const moved = (before) => Math.round((wrap.getBoundingClientRect().top - before) * 10) / 10;
     try {
-      // "Collapse all" at the bottom of the host page: the table gets much shorter
-      let sr = mount('1200px');
-      out.boxHeight = sr.querySelector('.pgp-main').getBoundingClientRect().height;
+      // 1. From scrollTop = 0: Collapse all & Flame -> Table leave 0 permanent minHeight void
+      let sr = mount('1200px', bigShrinkPlan);
+      out.bigBoxHeight = sr.querySelector('.pgp-main').getBoundingClientRect().height;
+      button(sr, 'Collapse all').click();
+      out.topCollapseMinHeight = sr.querySelector('.pgp-main').style.minHeight;
+      out.topCollapseHeight = sr.querySelector('.pgp-main').getBoundingClientRect().height;
+
+      sr = mount('1200px', bigShrinkPlan);
+      button(sr, 'Collapse all').click();
+      button(sr, 'Flame').click();
+      button(sr, 'Table').click();
+      out.topSwitchMinHeight = sr.querySelector('.pgp-main').style.minHeight;
+      out.topSwitchHeight = sr.querySelector('.pgp-main').getBoundingClientRect().height;
+
+      // 2. From bottom: Collapse all has < 1px jump, shrinks floor on scroll-up, clears minHeight
+      sr = mount('1200px', bigShrinkPlan);
       toBottom();
       let before = wrap.getBoundingClientRect().top;
       button(sr, 'Collapse all').click();
+      out.bigCollapseAll = moved(before);
+      out.bottomCollapseMinHeightBefore = sr.querySelector('.pgp-main').style.minHeight;
+      const st0 = sc.scrollTop;
+      sc.scrollTop = Math.max(0, st0 - 200);
+      sc.dispatchEvent(new Event('scroll'));
+      out.scrollStepTopDelta = Math.round((st0 - sc.scrollTop) * 10) / 10;
+      out.bottomCollapseMinHeightMid = parseFloat(sr.querySelector('.pgp-main').style.minHeight || '0');
+      sc.scrollTop = 0;
+      sc.dispatchEvent(new Event('scroll'));
+      out.bottomCollapseMinHeightAfter = sr.querySelector('.pgp-main').style.minHeight;
+      out.bottomCollapseHeightAfter = sr.querySelector('.pgp-main').getBoundingClientRect().height;
+
+      // 3. Original PR #12 scenarios (30-pair plan): Collapse all at bottom, foldRow mid-page, Flame -> Table at bottom
+      sr = mount('1200px');
+      out.boxHeight = sr.querySelector('.pgp-main').getBoundingClientRect().height;
+      toBottom();
+      before = wrap.getBoundingClientRect().top;
+      button(sr, 'Collapse all').click();
       out.collapseAll = moved(before);
+      sc.scrollTop = 0;
+      sc.dispatchEvent(new Event('scroll'));
+      out.pr12CollapseMinHeightAfter = sr.querySelector('.pgp-main').style.minHeight;
+
       // Fold the last row with the table box scrolled to its end: the box cannot make up the
       // shift, so the host scroller has to (mid-page, so it has room)
       sr = mount('400px');
@@ -845,14 +890,20 @@ test('Embedded in a host that scrolls an inner element: clicks in the viewer do 
       out.foldLabel = row(sr, 's30').textContent.slice(0, 40);
       row(sr, 's30').querySelector('button[aria-label$="subtree"]').click();
       out.foldRow = Math.round((row(sr, 's30').getBoundingClientRect().top - r0) * 10) / 10;
-      // Flame (61 rows, fills the box) -> the collapsed table (31 rows) at the bottom of the host page
-      sr = mount('1200px');
+
+      // Flame (61 rows, fills the box) -> the collapsed table at the bottom of the host page
+      sr = mount('1200px', bigShrinkPlan);
       button(sr, 'Collapse all').click();
       button(sr, 'Flame').click();
       toBottom();
       before = wrap.getBoundingClientRect().top;
       button(sr, 'Table').click();
       out.switchView = moved(before);
+      out.bottomSwitchMinHeightBefore = sr.querySelector('.pgp-main').style.minHeight;
+      sc.scrollTop = 0;
+      sc.dispatchEvent(new Event('scroll'));
+      out.bottomSwitchMinHeightAfter = sr.querySelector('.pgp-main').style.minHeight;
+      out.bottomSwitchHeightAfter = sr.querySelector('.pgp-main').getBoundingClientRect().height;
     } catch (e) {
       out.error = String(e && e.stack || e);
     }
@@ -868,8 +919,129 @@ test('Embedded in a host that scrolls an inner element: clicks in the viewer do 
     ) as Record<string, number | string>;
     assert.equal(res.error, undefined, String(res.error));
     assert.ok((res.boxHeight as number) > 1100, `table box not at max-height: ${JSON.stringify(res)}`);
-    for (const k of ['collapseAll', 'foldRow', 'switchView']) {
+    assert.ok((res.bigBoxHeight as number) > 1100, `bigShrink table box not at max-height: ${JSON.stringify(res)}`);
+    for (const k of ['collapseAll', 'bigCollapseAll', 'foldRow', 'switchView']) {
       assert.ok(Math.abs(res[k] as number) < 1, `${k}: moved ${res[k]} px (${JSON.stringify(res)})`);
+    }
+    assert.equal(res.topCollapseMinHeight, '', 'top Collapse all should not leave minHeight');
+    assert.ok((res.topCollapseHeight as number) < (res.bigBoxHeight as number) - 400, `top Collapse all left void: ${JSON.stringify(res)}`);
+    assert.equal(res.topSwitchMinHeight, '', 'top Flame -> Table should not leave minHeight');
+    assert.ok((res.topSwitchHeight as number) < (res.bigBoxHeight as number) - 400, `top Flame -> Table left void: ${JSON.stringify(res)}`);
+    assert.notEqual(res.bottomCollapseMinHeightBefore, '', 'bottom Collapse all should apply scroll-demand floor');
+    assert.ok(Math.abs((res.scrollStepTopDelta as number) - 200) < 2, `scroll-up step clamped unexpectedly: ${JSON.stringify(res)}`);
+    assert.ok((res.bottomCollapseMinHeightMid as number) > 950 && (res.bottomCollapseMinHeightMid as number) < 1050, `minHeight did not shrink smoothly on scroll-up: ${JSON.stringify(res)}`);
+    assert.equal(res.bottomCollapseMinHeightAfter, '', 'scroll-up to top should clear minHeight after Collapse all');
+    assert.ok((res.bottomCollapseHeightAfter as number) < (res.bigBoxHeight as number) - 400, `bottom Collapse all retained void after scroll-up: ${JSON.stringify(res)}`);
+    assert.equal(res.pr12CollapseMinHeightAfter, '', 'PR #12 Collapse all should clear minHeight after scroll-up');
+    assert.notEqual(res.bottomSwitchMinHeightBefore, '', 'bottom Flame -> Table should apply scroll-demand floor');
+    assert.equal(res.bottomSwitchMinHeightAfter, '', 'scroll-up to top should clear minHeight after Flame -> Table');
+    assert.ok((res.bottomSwitchHeightAfter as number) < (res.bigBoxHeight as number) - 400, `bottom Flame -> Table retained void after scroll-up: ${JSON.stringify(res)}`);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('Embedded 1000px container fits parallel join table without horizontal overflow', async (t) => {
+  const chrome = findChromeBinary();
+  const bundlePath = resolveBrowserBundle();
+  if (!chrome || !bundlePath) {
+    if (process.env.CI) assert.fail('Chrome and the browser bundle are required in CI');
+    t.skip('No Chrome/Chromium or browser bundle available');
+    return;
+  }
+  const bundleJs = readFileSync(bundlePath, 'utf8').replace(/<\/script>/gi, '<\\/script>');
+  const workDir = mkdtempSync(join(tmpdir(), 'pgprism-narrow-embed-'));
+  try {
+    const htmlPath = join(workDir, 'harness.html');
+    writeFileSync(
+      htmlPath,
+      `<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  body { margin: 0; padding: 16px; }
+  #wrap { margin: 0 auto; }
+</style></head>
+<body>
+  <div id="wrap"></div>
+  <pre id="results"></pre>
+  <script>${bundleJs}</script>
+  <script>
+    const planText = ${JSON.stringify(MOVIES_SEQ_SCANS_PLAN)};
+    const wrap = document.getElementById('wrap');
+    const out = [];
+    try {
+      for (const width of [1000, 1180, 1280]) {
+        wrap.innerHTML = '';
+        wrap.style.width = width + 'px';
+        const el = document.createElement('pg-plan');
+        el.setAttribute('theme', 'dark');
+        el.setAttribute('max-height', '600px');
+        wrap.appendChild(el);
+        el.plan = planText;
+        const sr = el.shadowRoot;
+        const main = sr.querySelector('.pgp-main');
+        const root = sr.querySelector('.pgp-root');
+        const subEl = sr.querySelector('.pgp-node-sub');
+        const baseSample = {
+          width,
+          withInsp: false,
+          rootWidth: Math.round(root.getBoundingClientRect().width * 10) / 10,
+          scrollWidth: main.scrollWidth,
+          clientWidth: main.clientWidth,
+          nodeSubDisplay: subEl ? getComputedStyle(subEl).display : 'missing',
+        };
+        out.push(baseSample);
+
+        // Select deepest node (depth 6) to open the inspector as well
+        const deepRow = Array.from(sr.querySelectorAll('[data-node-id]')).find((r) => r.textContent.includes('actor a'));
+        deepRow.click();
+        const mainInsp = sr.querySelector('.pgp-main');
+        const th5 = sr.querySelector('.pgp-table th:nth-child(5)');
+        const th7 = sr.querySelector('.pgp-table th:nth-child(7)');
+        out.push({
+          width,
+          withInsp: true,
+          hasInspClass: Boolean(sr.querySelector('.pgp-workspace.with-insp')),
+          rootWidth: Math.round(sr.querySelector('.pgp-root').getBoundingClientRect().width * 10) / 10,
+          scrollWidth: mainInsp.scrollWidth,
+          clientWidth: mainInsp.clientWidth,
+          col5Display: th5 ? getComputedStyle(th5).display : 'missing',
+          col7Display: th7 ? getComputedStyle(th7).display : 'missing',
+        });
+      }
+    } catch (e) {
+      out.push({ error: String(e && e.stack || e) });
+    }
+    document.getElementById('results').textContent = JSON.stringify(out);
+  </script>
+</body></html>`
+    );
+    const dom = await dumpDomWithRetry(chrome, htmlPath, workDir);
+    const m = /<pre id="results">([\s\S]*?)<\/pre>/.exec(dom);
+    assert.ok(m, 'results block missing');
+    const samples = JSON.parse(
+      m[1]!.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+    ) as Array<Record<string, unknown>>;
+    for (const s of samples) {
+      assert.equal(s.error, undefined, String(s.error));
+      const ctx = `width=${s.width} withInsp=${s.withInsp}`;
+      assert.ok((s.rootWidth as number) <= (s.width as number) + 0.5, `${ctx}: rootWidth ${s.rootWidth} > ${s.width}`);
+      assert.ok(
+        (s.scrollWidth as number) <= (s.clientWidth as number) + 2,
+        `${ctx}: horizontal overflow scrollWidth=${s.scrollWidth} > clientWidth=${s.clientWidth}`
+      );
+      if (!s.withInsp) {
+        if ((s.width as number) <= 1100) {
+          assert.equal(s.nodeSubDisplay, 'none', `${ctx}: expected .pgp-node-sub hidden below 1100px`);
+        } else {
+          assert.notEqual(s.nodeSubDisplay, 'none', `${ctx}: expected .pgp-node-sub visible above 1100px`);
+        }
+      } else {
+        assert.equal(s.hasInspClass, true, `${ctx}: inspector not opened`);
+        if ((s.width as number) <= 1420) {
+          assert.equal(s.col5Display, 'none', `${ctx}: col 5 should hide at <= 1420px`);
+          assert.equal(s.col7Display, 'none', `${ctx}: col 7 should hide at <= 1420px`);
+        }
+      }
     }
   } finally {
     rmSync(workDir, { recursive: true, force: true });

@@ -30,6 +30,8 @@ export const PGPRISM_CSS = `
   border: 1px solid var(--pgp-line);
   border-radius: 4px;
   overflow: hidden;
+  overflow-anchor: none;
+  container-type: inline-size;
   -webkit-font-smoothing: antialiased;
 }
 .pgp-root[data-theme="light"] {
@@ -324,35 +326,15 @@ export const PGPRISM_CSS = `
 .pgp-workspace.with-insp .pgp-node-sub {
   display: none;
 }
-.pgp-workspace.with-insp .pgp-table .pgp-node-cell {
-  min-width: 120px;
-}
 .pgp-workspace.with-insp .pgp-table th,
 .pgp-workspace.with-insp .pgp-table td {
   padding: 5px 6px;
 }
 .pgp-workspace.with-insp .pgp-table .pgp-node-title {
-  max-width: clamp(120px, 16vw, 200px);
+  max-width: clamp(120px, 16cqi, 200px);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-@media (max-width: 1420px) {
-  .pgp-workspace.with-insp .pgp-table th:nth-child(5),
-  .pgp-workspace.with-insp .pgp-table td:nth-child(5),
-  .pgp-workspace.with-insp .pgp-table th:nth-child(7),
-  .pgp-workspace.with-insp .pgp-table td:nth-child(7) {
-    display: none;
-  }
-}
-@media (max-width: 900px) {
-  .pgp-workspace.with-insp {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .pgp-inspector {
-    border-left: 0 !important;
-    border-top: 1px solid var(--pgp-line);
-  }
 }
 .pgp-main {
   min-width: 0;
@@ -491,8 +473,8 @@ export const PGPRISM_CSS = `
   display: flex;
   align-items: center;
   gap: 5px;
-  min-width: 170px;
-  padding-left: var(--pgp-indent, 0px);
+  min-width: 110px;
+  padding-left: min(var(--pgp-indent, 0px), 84px);
 }
 .pgp-depth-arrow {
   color: var(--pgp-ink-faint);
@@ -525,6 +507,8 @@ export const PGPRISM_CSS = `
 .pgp-node-title {
   font-weight: 600;
   color: var(--pgp-ink);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .pgp-node-sub {
   color: var(--pgp-ink-faint);
@@ -905,7 +889,43 @@ export const PGPRISM_CSS = `
 .pgp-worker-tbl th:first-child, .pgp-worker-tbl td:first-child {
   text-align: left;
 }
-@media (max-width: 600px) {
+@container (max-width: 1420px) {
+  .pgp-workspace.with-insp .pgp-table th:nth-child(5),
+  .pgp-workspace.with-insp .pgp-table td:nth-child(5),
+  .pgp-workspace.with-insp .pgp-table th:nth-child(7),
+  .pgp-workspace.with-insp .pgp-table td:nth-child(7) {
+    display: none;
+  }
+}
+@container (max-width: 1180px) {
+  .pgp-workspace.with-insp .pgp-table .pgp-node-title {
+    max-width: none;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+  .pgp-table th, .pgp-table td { padding: 5px 6px; }
+  .pgp-table th:first-child, .pgp-table td:first-child { padding-left: 10px; }
+  .pgp-table th:last-child, .pgp-table td:last-child { padding-right: 10px; }
+  .pgp-table th.num {
+    white-space: normal;
+    line-height: 1.2;
+  }
+  .pgp-bar-track { width: 52px; }
+}
+@container (max-width: 1100px) {
+  .pgp-table .pgp-node-sub { display: none; }
+}
+@container (max-width: 900px) {
+  .pgp-workspace.with-insp {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .pgp-inspector {
+    border-left: 0 !important;
+    border-top: 1px solid var(--pgp-line);
+  }
+}
+@container (max-width: 600px) {
   .pgp-diag-preview { display: none; }
   .pgp-flame-axis, .pgp-flame-row {
     grid-template-columns: minmax(110px, 42%) minmax(70px, 1fr) auto;
@@ -915,13 +935,13 @@ export const PGPRISM_CSS = `
   .pgp-table .pgp-node-sub, .pgp-table .pgp-depth-arrow { display: none; }
   .pgp-table .pgp-node-cell {
     box-sizing: border-box;
-    width: 40vw;
+    width: 40cqi;
     min-width: 0;
     flex-wrap: wrap;
     row-gap: 1px;
-    padding-left: calc(var(--pgp-indent, 0px) * 0.45);
+    padding-left: calc(min(var(--pgp-indent, 0px), 84px) * 0.45);
   }
-  .pgp-table .pgp-node-title { flex: 1 1 76px; min-width: 0; overflow-wrap: break-word; }
+  .pgp-table .pgp-node-title { flex: 1 1 76px; min-width: 0; overflow-wrap: anywhere; }
   .pgp-table th, .pgp-table td { padding: 6px 6px; }
   .pgp-table th.num { white-space: normal; }
   .pgp-table th:first-child, .pgp-table td:first-child { padding-left: 10px; }
