@@ -475,8 +475,13 @@ export function renderPlan(
   let theme: 'dark' | 'light' = resolveInitialTheme(container, options.theme);
   let explicitTheme = options.theme === 'dark' || options.theme === 'light';
   let view: ViewMode = options.view ?? 'table';
-  // Tallest the plan area has been for this plan; it never shrinks below it (see paint).
-  let mainMinHeight = 0;
+  // Scroll-demand floor: keeps the host scroller from clamping on view/collapse shrinks,
+  // and releases pixel-for-pixel as the user scrolls back up (zero permanent void).
+  let heldFloor = 0;
+  let lastScrollTop = 0;
+  let activeMain: HTMLElement | null = null;
+  let activeScroller: Element | null = null;
+  let activeScrollTarget: EventTarget | null = null;
   let metric: MetricMode = resolveMetric(parsed, options.metric);
   let selectedId: string | null =
     options.selectedNode && findNode(parsed.plan, options.selectedNode) ? options.selectedNode : null;
@@ -574,6 +579,41 @@ export function renderPlan(
     return typeof document !== 'undefined' ? document.scrollingElement : null;
   };
 
+  const scrollEventTarget = (scroller: Element): EventTarget =>
+    typeof document !== 'undefined' && scroller === document.scrollingElement && typeof window !== 'undefined'
+      ? window
+      : scroller;
+
+  function detachScrollListener(): void {
+    if (activeScrollTarget) {
+      activeScrollTarget.removeEventListener?.('scroll', onHostScroll);
+      activeScrollTarget = null;
+    }
+    activeScroller = null;
+  }
+
+  function onHostScroll(): void {
+    if (!activeScroller || !activeMain) return;
+    const st = activeScroller.scrollTop;
+    if (st <= 0) {
+      heldFloor = 0;
+      lastScrollTop = 0;
+      activeMain.style.minHeight = '';
+      detachScrollListener();
+      return;
+    }
+    if (st < lastScrollTop) {
+      heldFloor = Math.max(0, heldFloor - (lastScrollTop - st));
+      activeMain.style.minHeight = heldFloor > 0 ? `${Math.ceil(heldFloor)}px` : '';
+      if (heldFloor === 0 || (activeMain.offsetHeight || 0) > Math.ceil(heldFloor)) {
+        heldFloor = 0;
+        activeMain.style.minHeight = '';
+        detachScrollListener();
+      }
+    }
+    lastScrollTop = st;
+  }
+
   // Collapse/expand rebuilds the view; keep the clicked row at the same place on screen (#6).
   const toggleCollapseKeepingRow = (id: string) => {
     const rowTop = () => rootEl.querySelector(`[data-node-id="${id}"]`)?.getBoundingClientRect?.().top;
@@ -615,6 +655,19 @@ export function renderPlan(
   };
 
   const paint = () => {
+    const prevMain = rootEl.querySelector('.pgp-main') as HTMLElement | null;
+    const prevMainH = prevMain?.offsetHeight ?? 0;
+    const scroller = prevMainH > 0 ? hostScroller() : null;
+    const savedScrollTop = scroller ? scroller.scrollTop : 0;
+    const slack =
+      scroller && savedScrollTop > 0
+        ? Math.max(0, scroller.scrollHeight - (savedScrollTop + scroller.clientHeight))
+        : Infinity;
+    const floor = Number.isFinite(slack) ? Math.max(0, prevMainH - slack) : 0;
+    detachScrollListener();
+    heldFloor = floor;
+    activeMain = null;
+
     rootEl.setAttribute('data-theme', theme);
     clearNode(rootEl);
 
@@ -814,9 +867,12 @@ export function renderPlan(
     const selectedNode = findNode(parsed.plan, selectedId);
     const showInsp = Boolean(selectedNode) && view !== 'text' && view !== 'json';
     const workspace = h('div', { className: `pgp-workspace ${showInsp ? 'with-insp' : ''}` });
+    const mainStyle: Record<string, string> = {};
+    if (currentOpts.maxHeight) mainStyle.maxHeight = currentOpts.maxHeight;
+    if (floor > 0) mainStyle.minHeight = `${Math.ceil(floor)}px`;
     const main = h('div', {
       className: 'pgp-main',
-      style: currentOpts.maxHeight ? { maxHeight: currentOpts.maxHeight } : undefined,
+      style: Object.keys(mainStyle).length > 0 ? mainStyle : undefined,
     });
 
     if (view === 'table') {
@@ -872,12 +928,20 @@ export function renderPlan(
       );
     }
     rootEl.appendChild(workspace);
-    // With maxHeight (embedded), a shorter view (Collapse all, Flame, a filter) would shrink the
-    // page; near the bottom of the host page its scroller then jumps. Keep the plan area as tall
-    // as it has been for this plan. Without maxHeight it could be thousands of px: not held.
-    if (currentOpts.maxHeight) {
-      if (mainMinHeight && main.style) main.style.minHeight = `${mainMinHeight}px`;
-      mainMinHeight = Math.max(mainMinHeight, main.offsetHeight || 0);
+    activeMain = main;
+    if (scroller && savedScrollTop > 0 && scroller.scrollTop < savedScrollTop) {
+      scroller.scrollTop = savedScrollTop;
+    }
+    if (floor > 0 && scroller) {
+      if ((main.offsetHeight || 0) > Math.ceil(floor)) {
+        heldFloor = 0;
+        main.style.minHeight = '';
+      } else {
+        lastScrollTop = scroller.scrollTop;
+        activeScroller = scroller;
+        activeScrollTarget = scrollEventTarget(scroller);
+        activeScrollTarget.addEventListener?.('scroll', onHostScroll, { passive: true });
+      }
     }
   };
 
@@ -894,7 +958,6 @@ export function renderPlan(
     update(nextPlan: string | unknown, nextOptions?: RenderOptions) {
       parsed = parsePlan(nextPlan);
       diagnostics = diagnosePlan(parsed);
-      mainMinHeight = 0;
       if (nextOptions) {
         currentOpts = { ...currentOpts, ...nextOptions };
         if (nextOptions.view) view = nextOptions.view;
@@ -936,6 +999,9 @@ export function renderPlan(
       return { view, metric, selectedNodeId: selectedId };
     },
     destroy() {
+      detachScrollListener();
+      activeMain = null;
+      heldFloor = 0;
       themeObserver?.disconnect();
       schemeMedia?.removeEventListener?.('change', syncAutoTheme);
       clearNode(mountPoint);
