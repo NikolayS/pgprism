@@ -395,6 +395,8 @@ export interface RenderOptions {
   showToolbar?: boolean;
   /** Show the built-in Light/Dark mode button (default true). Set false when the host page owns the theme. */
   showThemeToggle?: boolean;
+  /** Show the toolbar Copy for LLM button (default true). Set false when the embedding host provides its own AI handoff. */
+  showCopyForLlm?: boolean;
   /** Open the Diagnostics list when the plan has findings (default false: collapsed). */
   expandDiagnostics?: boolean;
   maxHeight?: string;
