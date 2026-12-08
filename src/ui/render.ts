@@ -464,8 +464,9 @@ function createChevronIcon(): SVGSVGElement {
 function renderMetricDropdown(
   metricOpts: Array<[MetricMode, string]>,
   activeMetric: MetricMode,
-  onSelect: (m: MetricMode) => void,
-  setCleanup: (fn: (() => void) | null) => void
+  onSelect: (m: MetricMode, viaKeyboard: boolean) => void,
+  setCleanup: (fn: (() => void) | null) => void,
+  containerRoot?: HTMLElement
 ): HTMLElement {
   const currentLabel = metricOpts.find(([mv]) => mv === activeMetric)?.[1] ?? metricOpts[0]?.[1] ?? '';
   let open = false;
@@ -536,7 +537,7 @@ function renderMetricDropdown(
     );
     item.addEventListener('click', () => {
       closeMenu(false);
-      onSelect(mv);
+      onSelect(mv, false);
     });
     item.addEventListener('focus', () => {
       activeIdx = idx;
@@ -545,12 +546,30 @@ function renderMetricDropdown(
     return item;
   });
 
+  const updateMenuAlignment = () => {
+    menu.className = 'pgp-dropdown-menu';
+    const triggerRect = trigger.getBoundingClientRect?.();
+    const menuRect = menu.getBoundingClientRect?.();
+    if (!triggerRect || !menuRect || menuRect.width <= 0) return;
+    const rootRect = containerRoot?.getBoundingClientRect?.();
+    const viewportRight =
+      typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 0
+        ? window.innerWidth
+        : Infinity;
+    const containerRight =
+      rootRect && rootRect.width > 0 ? Math.min(rootRect.right, viewportRight) : viewportRight;
+    if (triggerRect.left + menuRect.width > containerRight) {
+      menu.className = 'pgp-dropdown-menu pgp-dropdown-menu-right';
+    }
+  };
+
   const openMenu = () => {
     if (open) return;
     open = true;
     activeIdx = Math.max(0, metricOpts.findIndex(([mv]) => mv === activeMetric));
     menu.hidden = false;
     menu.removeAttribute('hidden');
+    updateMenuAlignment();
     trigger.setAttribute('aria-expanded', 'true');
 
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
@@ -628,7 +647,7 @@ function renderMetricDropdown(
       e.stopPropagation?.();
       const chosen = metricOpts[cur]?.[0];
       closeMenu(false);
-      if (chosen) onSelect(chosen);
+      if (chosen) onSelect(chosen, true);
     } else if (e.key === 'Escape') {
       e.preventDefault?.();
       e.stopPropagation?.();
@@ -990,15 +1009,18 @@ export function renderPlan(
             renderMetricDropdown(
               metricOpts,
               metric,
-              (nextMetric) => {
+              (nextMetric, viaKeyboard) => {
                 metric = nextMetric;
                 emitState();
                 paint();
-                (rootEl.querySelector('.pgp-dropdown-trigger') as HTMLElement | null)?.focus?.({
-                  preventScroll: true,
-                });
+                if (viaKeyboard) {
+                  (rootEl.querySelector('.pgp-dropdown-trigger') as HTMLElement | null)?.focus?.({
+                    preventScroll: true,
+                  });
+                }
               },
-              setDropdownCleanup
+              setDropdownCleanup,
+              rootEl
             )
           );
         }
