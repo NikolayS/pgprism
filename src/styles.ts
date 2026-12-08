@@ -22,17 +22,26 @@ export const PGPRISM_CSS = `
   --pgp-sel: rgba(255, 122, 51, 0.10);
   --pgp-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
   --pgp-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+  --pgp-radius: 4px;
   font-family: var(--pgp-sans);
   font-size: 13px;
   line-height: 1.45;
   color: var(--pgp-ink);
   background: var(--pgp-bg);
   border: 1px solid var(--pgp-line);
-  border-radius: 4px;
-  overflow: hidden;
+  border-radius: var(--pgp-radius);
+  overflow: visible;
   overflow-anchor: none;
   container-type: inline-size;
   -webkit-font-smoothing: antialiased;
+}
+.pgp-root > :first-child {
+  border-top-left-radius: 3px;
+  border-top-right-radius: 3px;
+}
+.pgp-root > :last-child {
+  border-bottom-left-radius: 3px;
+  border-bottom-right-radius: 3px;
 }
 .pgp-root[data-theme="light"] {
   --pgp-bg: #ffffff;
@@ -285,6 +294,9 @@ export const PGPRISM_CSS = `
   margin: 0 3px;
 }
 .pgp-toolbar {
+  position: relative;
+  z-index: 20;
+  overflow: visible;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -315,6 +327,108 @@ export const PGPRISM_CSS = `
 }
 .pgp-input:focus, .pgp-select:focus {
   border-color: var(--pgp-accent);
+}
+.pgp-dropdown {
+  position: relative;
+  display: inline-block;
+}
+.pgp-dropdown-trigger {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  line-height: 1.25;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 80ms ease;
+}
+.pgp-dropdown-trigger:hover {
+  border-color: var(--pgp-ink-soft);
+}
+.pgp-dropdown-trigger[aria-expanded="true"] {
+  border-color: var(--pgp-accent);
+}
+.pgp-dropdown-caret {
+  display: inline-flex;
+  align-items: center;
+  color: var(--pgp-ink-faint);
+  flex-shrink: 0;
+  transition: transform 100ms ease;
+}
+.pgp-dropdown-trigger[aria-expanded="true"] .pgp-dropdown-caret {
+  transform: rotate(180deg);
+}
+.pgp-dropdown-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 40;
+  min-width: 100%;
+  width: max-content;
+  padding: 4px;
+  border-radius: var(--pgp-radius);
+  background: var(--pgp-surface);
+  border: 1px solid var(--pgp-line-strong);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.48);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.pgp-dropdown-menu[hidden] {
+  display: none;
+}
+.pgp-root[data-theme="light"] .pgp-dropdown-menu {
+  background: var(--pgp-bg);
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.12);
+}
+.pgp-dropdown-item {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--pgp-ink-soft);
+  font-family: var(--pgp-sans);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.3;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  outline: none;
+}
+.pgp-dropdown-item:hover,
+.pgp-dropdown-item:focus-visible {
+  background: var(--pgp-surface-2);
+  color: var(--pgp-ink);
+  outline: 1px solid var(--pgp-accent);
+  outline-offset: -1px;
+}
+.pgp-dropdown-item:hover:not(:focus-visible) {
+  outline: none;
+}
+.pgp-dropdown-item[aria-selected="true"] {
+  background: var(--pgp-sel);
+  color: var(--pgp-accent);
+  font-weight: 600;
+}
+.pgp-dropdown-item[aria-selected="true"]:hover,
+.pgp-dropdown-item[aria-selected="true"]:focus-visible {
+  background: var(--pgp-sel);
+  color: var(--pgp-accent);
+}
+.pgp-dropdown-check {
+  width: 12px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--pgp-accent);
+  flex-shrink: 0;
 }
 .pgp-workspace {
   display: grid;
@@ -797,6 +911,7 @@ export const PGPRISM_CSS = `
 /* Inspector Panel */
 .pgp-inspector {
   border-left: 1px solid var(--pgp-line);
+  border-bottom-right-radius: 3px;
   background: var(--pgp-surface);
   padding: 14px 16px;
   overflow-y: auto;
@@ -923,6 +1038,7 @@ export const PGPRISM_CSS = `
   .pgp-inspector {
     border-left: 0 !important;
     border-top: 1px solid var(--pgp-line);
+    border-bottom-left-radius: 3px;
   }
 }
 @container (max-width: 600px) {

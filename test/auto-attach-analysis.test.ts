@@ -663,3 +663,237 @@ test('renderPlan exposes selectedNode, onStateChange, pgprism:state, setMetric, 
     else (globalThis as { document?: Document }).document = prevDoc;
   }
 });
+
+test('custom metric dropdown opens, updates state + onStateChange, handles Escape/outside-click/Shadow DOM, and cleans up listeners', () => {
+  const html = makeFakeEl('html', { 'data-theme': 'dark' });
+  const body = makeFakeEl('body');
+  html.appendChild(body);
+  const prevDoc = (globalThis as { document?: Document }).document;
+  const prevDocCtor = (globalThis as { Document?: typeof Document }).Document;
+  const prevShadowCtor = (globalThis as { ShadowRoot?: typeof ShadowRoot }).ShadowRoot;
+  class FakeDocument {}
+  class FakeShadowRoot {}
+  (globalThis as { Document?: typeof Document }).Document = FakeDocument as unknown as typeof Document;
+  (globalThis as { ShadowRoot?: typeof ShadowRoot }).ShadowRoot = FakeShadowRoot as unknown as typeof ShadowRoot;
+
+  let focusedEl: FakeEl | null = null;
+  const makeTrackedEl = (tag: string): FakeEl => {
+    const el = makeFakeEl(tag) as FakeEl & { focus?: () => void };
+    el.focus = () => {
+      focusedEl = el;
+    };
+    const origQuery = el.querySelector.bind(el);
+    el.querySelector = (sel: string) => {
+      if (sel === '.pgp-dropdown-trigger') {
+        const walk = (n: FakeEl): FakeEl | null => {
+          if (n.classList.contains('pgp-dropdown-trigger')) return n;
+          for (const c of n.children) {
+            const hit = walk(c);
+            if (hit) return hit;
+          }
+          return null;
+        };
+        return walk(el);
+      }
+      return origQuery(sel);
+    };
+    return el;
+  };
+
+  const docListeners = new Map<string, Set<(e: unknown) => void>>();
+  const doc = {
+    documentElement: html,
+    body,
+    createElement: (tag: string) => makeTrackedEl(tag),
+    createElementNS: (_ns: string, tag: string) => makeTrackedEl(tag),
+    createTextNode: (txt: string) => makeFakeEl('#text', {}, txt),
+    addEventListener: (type: string, fn: (e: unknown) => void) => {
+      let set = docListeners.get(type);
+      if (!set) {
+        set = new Set();
+        docListeners.set(type, set);
+      }
+      set.add(fn);
+    },
+    removeEventListener: (type: string, fn: (e: unknown) => void) => {
+      docListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent: (ev: { type: string }) => {
+      for (const fn of [...(docListeners.get(ev.type) ?? [])]) fn(ev);
+      return true;
+    },
+  };
+  (globalThis as { document?: Document }).document = doc as unknown as Document;
+
+  const docCount = (type: string) => docListeners.get(type)?.size ?? 0;
+  const assertNoDocListeners = () => {
+    assert.equal(docCount('pointerdown'), 0, 'pointerdown listener leaked');
+    assert.equal(docCount('click'), 0, 'click listener leaked');
+    assert.equal(docCount('keydown'), 0, 'keydown listener leaked');
+  };
+  const texts = (el: FakeEl): string[] =>
+    el.tagName === '#TEXT' ? [el.textContent] : el.children.flatMap((c) => texts(c));
+  const find = (el: FakeEl, pred: (e: FakeEl) => boolean): FakeEl | undefined =>
+    pred(el) ? el : el.children.map((c) => find(c, pred)).find(Boolean);
+  const findAll = (el: FakeEl, pred: (e: FakeEl) => boolean): FakeEl[] =>
+    [...(pred(el) ? [el] : []), ...el.children.flatMap((c) => findAll(c, pred))];
+
+  const plan = `Seq Scan on users  (cost=0.00..31.00 rows=550 width=32) (actual time=0.012..0.089 rows=550 loops=1)
+  Buffers: shared hit=12`;
+  const stateEvents: PlanState[] = [];
+  const keyEv = (key: string, extra: Record<string, unknown> = {}) => ({
+    type: 'keydown',
+    key,
+    preventDefault() {},
+    stopPropagation() {},
+    ...extra,
+  });
+
+  try {
+    const container = makeTrackedEl('div');
+    body.appendChild(container);
+    const handle = renderPlan(container as unknown as HTMLElement, plan, {
+      useShadow: false,
+      injectStyles: false,
+      onStateChange: (s) => stateEvents.push(s),
+    });
+
+    const getParts = (root: FakeEl) => {
+      const dropdown = find(root, (e) => e.classList.contains('pgp-dropdown'))!;
+      const trigger = find(root, (e) => e.classList.contains('pgp-dropdown-trigger'))!;
+      const menu = find(root, (e) => e.classList.contains('pgp-dropdown-menu'))!;
+      const options = findAll(menu, (e) => e.getAttribute('role') === 'option');
+      return { dropdown, trigger, menu, options };
+    };
+
+    let parts = getParts(container);
+    assert.ok(parts.trigger.classList.contains('pgp-select'));
+    assert.equal(parts.trigger.getAttribute('aria-haspopup'), 'listbox');
+    assert.equal(parts.trigger.getAttribute('aria-expanded'), 'false');
+    assert.equal(parts.trigger.getAttribute('aria-label'), 'Metric');
+    assert.equal(parts.menu.getAttribute('role'), 'listbox');
+    assert.equal(parts.menu.hidden, true);
+    assert.equal(parts.options.length, 7);
+    assert.ok(texts(parts.trigger).includes('Buffers (all)'));
+    assertNoDocListeners();
+
+    // Open dropdown via trigger click
+    parts.trigger.dispatchEvent({ type: 'click' });
+    assert.equal(parts.trigger.getAttribute('aria-expanded'), 'true');
+    assert.equal(parts.menu.hidden, false);
+    assert.equal(focusedEl, parts.options.find((o) => o.getAttribute('data-value') === 'buffers'));
+    assert.equal(docCount('click'), 1);
+    assert.equal(docCount('pointerdown'), 1);
+    assert.equal(docCount('keydown'), 1);
+
+    // Click inside dropdown keeps it open; click outside closes and cleans up
+    doc.dispatchEvent({ type: 'click', composedPath: () => [parts.trigger, parts.dropdown, container, body, html, doc] } as unknown as { type: string });
+    assert.equal(parts.menu.hidden, false);
+    doc.dispatchEvent({ type: 'pointerdown', composedPath: () => [body, html, doc] } as unknown as { type: string });
+    assert.equal(parts.menu.hidden, true);
+    assert.equal(parts.trigger.getAttribute('aria-expanded'), 'false');
+    assertNoDocListeners();
+
+    // Keyboard: ArrowDown, ArrowUp, Escape closes and focuses trigger
+    parts.trigger.dispatchEvent({ type: 'click' });
+    parts.menu.dispatchEvent(keyEv('ArrowDown', { target: focusedEl }));
+    assert.equal(focusedEl, parts.options.find((o) => o.getAttribute('data-value') === 'diskReads'));
+    parts.menu.dispatchEvent(keyEv('ArrowUp', { target: focusedEl }));
+    assert.equal(focusedEl, parts.options.find((o) => o.getAttribute('data-value') === 'buffers'));
+    parts.menu.dispatchEvent(keyEv('Escape'));
+    assert.equal(parts.menu.hidden, true);
+    assert.equal(parts.trigger.getAttribute('aria-expanded'), 'false');
+    assert.equal(focusedEl, parts.trigger);
+    assertNoDocListeners();
+
+    // Selecting an option updates metric, triggers onStateChange, rebuilds UI, and focuses trigger
+    parts.trigger.dispatchEvent({ type: 'click' });
+    const exclOpt = parts.options.find((o) => o.getAttribute('data-value') === 'exclusiveTime')!;
+    exclOpt.dispatchEvent({ type: 'click' });
+    assert.deepEqual(handle.getState(), { view: 'table', metric: 'exclusiveTime', selectedNodeId: null });
+    assert.deepEqual(stateEvents.at(-1), { view: 'table', metric: 'exclusiveTime', selectedNodeId: null });
+    assertNoDocListeners();
+
+    parts = getParts(container);
+    assert.ok(texts(parts.trigger).includes('Exclusive time'));
+    assert.equal(parts.trigger.getAttribute('aria-expanded'), 'false');
+    assert.equal(focusedEl, parts.trigger);
+
+    // Keyboard End + Enter selects 'cost', and Tab closes
+    parts.trigger.dispatchEvent({ type: 'click' });
+    parts.menu.dispatchEvent(keyEv('End', { target: focusedEl }));
+    assert.equal(focusedEl, parts.options.find((o) => o.getAttribute('data-value') === 'cost'));
+    parts.menu.dispatchEvent(keyEv('Enter', { target: focusedEl }));
+    assert.equal(handle.getState().metric, 'cost');
+    assert.equal(stateEvents.at(-1)?.metric, 'cost');
+    assertNoDocListeners();
+
+    parts = getParts(container);
+    parts.trigger.dispatchEvent({ type: 'click' });
+    parts.menu.dispatchEvent(keyEv('Tab', { shiftKey: false }));
+    assert.equal(parts.menu.hidden, true);
+    assertNoDocListeners();
+
+    // View switch (re-render) while dropdown is open cleans up listeners
+    parts.trigger.dispatchEvent({ type: 'click' });
+    assert.equal(docCount('click'), 1);
+    handle.setView('flame');
+    assertNoDocListeners();
+
+    // destroy() while dropdown is open cleans up listeners
+    handle.setView('table');
+    parts = getParts(container);
+    parts.trigger.dispatchEvent({ type: 'click' });
+    assert.equal(docCount('click'), 1);
+    handle.destroy();
+    assertNoDocListeners();
+
+    // Shadow DOM (<pg-plan>): composedPath handles clicks inside and outside shadow root
+    const pgEl = new PgPlanElement();
+    const fakeHost = makeFakeEl('pg-plan', { plan });
+    Object.defineProperties(pgEl, Object.getOwnPropertyDescriptors(fakeHost));
+    let sr: FakeEl | null = null;
+    Object.defineProperty(pgEl, 'shadowRoot', { get: () => sr });
+    (pgEl as unknown as { attachShadow: () => FakeEl }).attachShadow = () => {
+      sr = makeFakeEl('#shadow-root');
+      Object.setPrototypeOf(sr, FakeShadowRoot.prototype);
+      return sr;
+    };
+    body.appendChild(pgEl as unknown as FakeEl);
+    pgEl.connectedCallback();
+
+    const srParts = getParts(sr!);
+    srParts.trigger.dispatchEvent({ type: 'click' });
+    assert.equal(srParts.menu.hidden, false);
+    assert.equal(docCount('click'), 1);
+
+    // Click inside Shadow DOM on dropdown keeps it open
+    doc.dispatchEvent({
+      type: 'click',
+      composedPath: () => [srParts.trigger, srParts.dropdown, sr!, pgEl, body, html, doc],
+    } as unknown as { type: string });
+    assert.equal(srParts.menu.hidden, false);
+
+    // Click inside Shadow DOM outside dropdown closes it
+    const otherShadowChild = makeFakeEl('div');
+    doc.dispatchEvent({
+      type: 'click',
+      composedPath: () => [otherShadowChild, sr!, pgEl, body, html, doc],
+    } as unknown as { type: string });
+    assert.equal(srParts.menu.hidden, true);
+    assertNoDocListeners();
+
+    // disconnectedCallback() while open cleans up listeners
+    srParts.trigger.dispatchEvent({ type: 'click' });
+    assert.equal(docCount('click'), 1);
+    pgEl.disconnectedCallback();
+    assertNoDocListeners();
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as { document?: Document }).document;
+    else (globalThis as { document?: Document }).document = prevDoc;
+    if (prevDocCtor === undefined) delete (globalThis as { Document?: typeof Document }).Document;
+    else (globalThis as { Document?: typeof Document }).Document = prevDocCtor;
+    if (prevShadowCtor === undefined) delete (globalThis as { ShadowRoot?: typeof ShadowRoot }).ShadowRoot;
+    else (globalThis as { ShadowRoot?: typeof ShadowRoot }).ShadowRoot = prevShadowCtor;
+  }
+});

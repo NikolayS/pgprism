@@ -443,6 +443,210 @@ function renderMetaStrip(parsed: ParsedExplain): HTMLElement | null {
   return h('div', { className: 'pgp-meta-strip' }, ...items);
 }
 
+function createChevronIcon(): SVGSVGElement {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 12 12');
+  svg.setAttribute('width', '10');
+  svg.setAttribute('height', '10');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.6');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', 'M2.5 4.5 6 8l3.5-3.5');
+  svg.appendChild(path);
+  return svg;
+}
+
+function renderMetricDropdown(
+  metricOpts: Array<[MetricMode, string]>,
+  activeMetric: MetricMode,
+  onSelect: (m: MetricMode) => void,
+  setCleanup: (fn: (() => void) | null) => void
+): HTMLElement {
+  const currentLabel = metricOpts.find(([mv]) => mv === activeMetric)?.[1] ?? metricOpts[0]?.[1] ?? '';
+  let open = false;
+  let activeIdx = Math.max(0, metricOpts.findIndex(([mv]) => mv === activeMetric));
+
+  const trigger = h(
+    'button',
+    {
+      type: 'button',
+      className: 'pgp-select pgp-dropdown-trigger',
+      'aria-haspopup': 'listbox',
+      'aria-expanded': 'false',
+      'aria-label': 'Metric',
+    },
+    h('span', { className: 'pgp-dropdown-label' }, currentLabel),
+    h('span', { className: 'pgp-dropdown-caret', 'aria-hidden': 'true' }, createChevronIcon())
+  );
+
+  const menu = h('div', {
+    className: 'pgp-dropdown-menu',
+    role: 'listbox',
+    'aria-label': 'Metric',
+    hidden: true,
+  });
+  menu.hidden = true;
+
+  const dropdown = h('div', { className: 'pgp-dropdown' }, trigger, menu);
+
+  const isInsideDropdown = (e: Event): boolean => {
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : null;
+    if (path && path.length > 0) return path.includes(dropdown);
+    const t = e.target;
+    if (!t) return false;
+    if (typeof Node !== 'undefined' && t instanceof Node && typeof dropdown.contains === 'function') {
+      return dropdown.contains(t);
+    }
+    let cur = t as { parentNode?: unknown; parentElement?: unknown } | null;
+    while (cur) {
+      if (cur === dropdown) return true;
+      cur = (cur.parentNode ?? cur.parentElement ?? null) as { parentNode?: unknown; parentElement?: unknown } | null;
+    }
+    return false;
+  };
+
+  const closeMenu = (restoreFocus: boolean) => {
+    if (!open) return;
+    open = false;
+    setCleanup(null);
+    trigger.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) trigger.focus?.({ preventScroll: true });
+    menu.hidden = true;
+    menu.setAttribute('hidden', '');
+  };
+
+  const items: HTMLButtonElement[] = metricOpts.map(([mv, ml], idx) => {
+    const selected = mv === activeMetric;
+    const item = h(
+      'button',
+      {
+        type: 'button',
+        className: 'pgp-dropdown-item',
+        role: 'option',
+        'aria-selected': String(selected),
+        'data-value': mv,
+      },
+      h('span', null, ml),
+      h('span', { className: 'pgp-dropdown-check', 'aria-hidden': 'true' }, selected ? '✓' : null)
+    );
+    item.addEventListener('click', () => {
+      closeMenu(false);
+      onSelect(mv);
+    });
+    item.addEventListener('focus', () => {
+      activeIdx = idx;
+    });
+    menu.appendChild(item);
+    return item;
+  });
+
+  const openMenu = () => {
+    if (open) return;
+    open = true;
+    activeIdx = Math.max(0, metricOpts.findIndex(([mv]) => mv === activeMetric));
+    menu.hidden = false;
+    menu.removeAttribute('hidden');
+    trigger.setAttribute('aria-expanded', 'true');
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      const onDocOutside = (e: Event) => {
+        if (!isInsideDropdown(e)) closeMenu(false);
+      };
+      const onDocKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') {
+          e.preventDefault?.();
+          e.stopPropagation?.();
+          closeMenu(true);
+        }
+      };
+      document.addEventListener('pointerdown', onDocOutside);
+      document.addEventListener('click', onDocOutside);
+      document.addEventListener('keydown', onDocKeyDown);
+      setCleanup(() => {
+        document.removeEventListener('pointerdown', onDocOutside);
+        document.removeEventListener('click', onDocOutside);
+        document.removeEventListener('keydown', onDocKeyDown);
+      });
+    }
+
+    items[activeIdx]?.focus?.({ preventScroll: true });
+  };
+
+  trigger.addEventListener('click', () => {
+    if (open) closeMenu(false);
+    else openMenu();
+  });
+
+  trigger.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault?.();
+      if (!open) {
+        openMenu();
+      } else {
+        activeIdx = e.key === 'ArrowDown' ? 0 : items.length - 1;
+        items[activeIdx]?.focus?.({ preventScroll: true });
+      }
+    } else if (e.key === 'Escape' && open) {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      closeMenu(true);
+    } else if (e.key === 'Tab' && open) {
+      closeMenu(false);
+    }
+  });
+
+  menu.addEventListener('keydown', (e) => {
+    const targetIdx = items.indexOf(e.target as HTMLButtonElement);
+    const cur = targetIdx >= 0 ? targetIdx : activeIdx;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      activeIdx = (cur + 1) % items.length;
+      items[activeIdx]?.focus?.({ preventScroll: true });
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      activeIdx = (cur - 1 + items.length) % items.length;
+      items[activeIdx]?.focus?.({ preventScroll: true });
+    } else if (e.key === 'Home') {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      activeIdx = 0;
+      items[0]?.focus?.({ preventScroll: true });
+    } else if (e.key === 'End') {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      activeIdx = items.length - 1;
+      items[activeIdx]?.focus?.({ preventScroll: true });
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      const chosen = metricOpts[cur]?.[0];
+      closeMenu(false);
+      if (chosen) onSelect(chosen);
+    } else if (e.key === 'Escape') {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      closeMenu(true);
+    } else if (e.key === 'Tab') {
+      if (e.shiftKey) {
+        e.preventDefault?.();
+        closeMenu(true);
+      } else {
+        trigger.focus?.({ preventScroll: true });
+        closeMenu(false);
+      }
+    }
+  });
+
+  return dropdown;
+}
+
 function resolveMetric(parsed: ParsedExplain, pref?: MetricMode | 'auto'): MetricMode {
   if (pref && pref !== 'auto') return pref;
   if (parsed.hasBuffers) return 'buffers';
@@ -482,6 +686,11 @@ export function renderPlan(
   let activeMain: HTMLElement | null = null;
   let activeScroller: Element | null = null;
   let activeScrollTarget: EventTarget | null = null;
+  let cleanupDropdownListeners: (() => void) | null = null;
+  const setDropdownCleanup = (fn: (() => void) | null) => {
+    cleanupDropdownListeners?.();
+    cleanupDropdownListeners = fn;
+  };
   let metric: MetricMode = resolveMetric(parsed, options.metric);
   let selectedId: string | null =
     options.selectedNode && findNode(parsed.plan, options.selectedNode) ? options.selectedNode : null;
@@ -655,6 +864,7 @@ export function renderPlan(
   };
 
   const paint = () => {
+    setDropdownCleanup(null);
     const prevMain = rootEl.querySelector('.pgp-main') as HTMLElement | null;
     const prevMainH = prevMain?.offsetHeight ?? 0;
     const scroller = prevMainH > 0 ? hostScroller() : null;
@@ -776,18 +986,21 @@ export function renderPlan(
           }
           rightTools.appendChild(grp);
         } else {
-          const metricSel = h('select', { className: 'pgp-select', 'aria-label': 'Metric' });
-          for (const [mv, ml] of metricOpts) {
-            const o = h('option', { value: mv }, ml);
-            if (mv === metric) o.selected = true;
-            metricSel.appendChild(o);
-          }
-          metricSel.addEventListener('change', () => {
-            metric = metricSel.value as MetricMode;
-            emitState();
-            paint();
-          });
-          rightTools.appendChild(metricSel);
+          rightTools.appendChild(
+            renderMetricDropdown(
+              metricOpts,
+              metric,
+              (nextMetric) => {
+                metric = nextMetric;
+                emitState();
+                paint();
+                (rootEl.querySelector('.pgp-dropdown-trigger') as HTMLElement | null)?.focus?.({
+                  preventScroll: true,
+                });
+              },
+              setDropdownCleanup
+            )
+          );
         }
 
         const hotBtn = h(
@@ -1003,6 +1216,7 @@ export function renderPlan(
       return { view, metric, selectedNodeId: selectedId };
     },
     destroy() {
+      setDropdownCleanup(null);
       detachScrollListener();
       activeMain = null;
       heldFloor = 0;
