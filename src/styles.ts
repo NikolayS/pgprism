@@ -378,6 +378,10 @@ export const PGPRISM_CSS = `
 .pgp-dropdown-menu[hidden] {
   display: none;
 }
+.pgp-dropdown-menu.pgp-dropdown-menu-right {
+  left: auto;
+  right: 0;
+}
 .pgp-root[data-theme="light"] .pgp-dropdown-menu {
   background: var(--pgp-bg);
   box-shadow: 0 6px 18px rgba(15, 23, 42, 0.12);
@@ -415,13 +419,13 @@ export const PGPRISM_CSS = `
 }
 .pgp-dropdown-item[aria-selected="true"] {
   background: var(--pgp-sel);
-  color: var(--pgp-accent);
+  color: var(--pgp-ink);
   font-weight: 600;
 }
 .pgp-dropdown-item[aria-selected="true"]:hover,
 .pgp-dropdown-item[aria-selected="true"]:focus-visible {
-  background: var(--pgp-sel);
-  color: var(--pgp-accent);
+  background: var(--pgp-surface-2);
+  color: var(--pgp-ink);
 }
 .pgp-dropdown-check {
   width: 12px;

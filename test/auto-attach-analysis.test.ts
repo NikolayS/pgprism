@@ -7,6 +7,7 @@ import {
   isLikelyExplainPlan,
   jsonToText,
   parsePlan,
+  PGPRISM_CSS,
   PgPlanElement,
   renderPlan,
   type PlanState,
@@ -669,6 +670,7 @@ test('custom metric dropdown opens, updates state + onStateChange, handles Escap
   const body = makeFakeEl('body');
   html.appendChild(body);
   const prevDoc = (globalThis as { document?: Document }).document;
+  const prevWin = (globalThis as { window?: Window }).window;
   const prevDocCtor = (globalThis as { Document?: typeof Document }).Document;
   const prevShadowCtor = (globalThis as { ShadowRoot?: typeof ShadowRoot }).ShadowRoot;
   class FakeDocument {}
@@ -806,7 +808,7 @@ test('custom metric dropdown opens, updates state + onStateChange, handles Escap
     assert.equal(focusedEl, parts.trigger);
     assertNoDocListeners();
 
-    // Selecting an option updates metric, triggers onStateChange, rebuilds UI, and focuses trigger
+    // Selecting an option via pointer click updates metric + onStateChange without flashing focus on rebuilt trigger
     parts.trigger.dispatchEvent({ type: 'click' });
     const exclOpt = parts.options.find((o) => o.getAttribute('data-value') === 'exclusiveTime')!;
     exclOpt.dispatchEvent({ type: 'click' });
@@ -817,9 +819,9 @@ test('custom metric dropdown opens, updates state + onStateChange, handles Escap
     parts = getParts(container);
     assert.ok(texts(parts.trigger).includes('Exclusive time'));
     assert.equal(parts.trigger.getAttribute('aria-expanded'), 'false');
-    assert.equal(focusedEl, parts.trigger);
+    assert.notEqual(focusedEl, parts.trigger, 'pointer click must not focus rebuilt trigger');
 
-    // Keyboard End + Enter selects 'cost', and Tab closes
+    // Keyboard End + Enter and Home + Space restore focus to rebuilt trigger, and Tab closes
     parts.trigger.dispatchEvent({ type: 'click' });
     parts.menu.dispatchEvent(keyEv('End', { target: focusedEl }));
     assert.equal(focusedEl, parts.options.find((o) => o.getAttribute('data-value') === 'cost'));
@@ -829,6 +831,45 @@ test('custom metric dropdown opens, updates state + onStateChange, handles Escap
     assertNoDocListeners();
 
     parts = getParts(container);
+    assert.equal(focusedEl, parts.trigger, 'keyboard Enter selection restores focus to rebuilt trigger');
+
+    parts.trigger.dispatchEvent({ type: 'click' });
+    parts.menu.dispatchEvent(keyEv('Home', { target: focusedEl }));
+    parts.menu.dispatchEvent(keyEv(' ', { target: focusedEl }));
+    assert.equal(handle.getState().metric, 'exclusiveTime');
+    parts = getParts(container);
+    assert.equal(focusedEl, parts.trigger, 'keyboard Space selection restores focus to rebuilt trigger');
+
+    // Right-edge clipping guard flips to right: 0 when menu overflows .pgp-root or viewport
+    assert.match(PGPRISM_CSS, /\.pgp-dropdown-item\[aria-selected="true"\]\s*\{[^}]*color:\s*var\(--pgp-ink\);/);
+    assert.match(PGPRISM_CSS, /\.pgp-dropdown-item\[aria-selected="true"\]:hover[\s\S]*?background:\s*var\(--pgp-surface-2\);/);
+    assert.match(PGPRISM_CSS, /\.pgp-dropdown-menu\.pgp-dropdown-menu-right\s*\{[^}]*left:\s*auto;\s*right:\s*0;/);
+
+    const rootEl = find(container, (e) => e.classList.contains('pgp-root'))!;
+    let rootRight = 375;
+    (rootEl as unknown as { getBoundingClientRect: () => { left: number; right: number; width: number } }).getBoundingClientRect =
+      () => ({ left: 0, right: rootRight, width: rootRight });
+    (parts.trigger as unknown as { getBoundingClientRect: () => { left: number; right: number; width: number } }).getBoundingClientRect =
+      () => ({ left: 290, right: 360, width: 70 });
+    (parts.menu as unknown as { getBoundingClientRect: () => { left: number; right: number; width: number } }).getBoundingClientRect =
+      () => ({ left: 290, right: 440, width: 150 });
+
+    parts.trigger.dispatchEvent({ type: 'click' });
+    assert.ok(parts.menu.classList.contains('pgp-dropdown-menu-right'), 'aligns right when menu overflows .pgp-root');
+    parts.menu.dispatchEvent(keyEv('Escape'));
+
+    rootRight = 800;
+    parts.trigger.dispatchEvent({ type: 'click' });
+    assert.ok(!parts.menu.classList.contains('pgp-dropdown-menu-right'), 'resets to left when menu fits inside .pgp-root');
+    parts.menu.dispatchEvent(keyEv('Escape'));
+
+    (globalThis as { window?: Window }).window = { innerWidth: 400 } as unknown as Window;
+    parts.trigger.dispatchEvent({ type: 'click' });
+    assert.ok(parts.menu.classList.contains('pgp-dropdown-menu-right'), 'aligns right when menu overflows viewport');
+    parts.menu.dispatchEvent(keyEv('Escape'));
+    if (prevWin === undefined) delete (globalThis as { window?: Window }).window;
+    else (globalThis as { window?: Window }).window = prevWin;
+
     parts.trigger.dispatchEvent({ type: 'click' });
     parts.menu.dispatchEvent(keyEv('Tab', { shiftKey: false }));
     assert.equal(parts.menu.hidden, true);
@@ -891,6 +932,8 @@ test('custom metric dropdown opens, updates state + onStateChange, handles Escap
   } finally {
     if (prevDoc === undefined) delete (globalThis as { document?: Document }).document;
     else (globalThis as { document?: Document }).document = prevDoc;
+    if (prevWin === undefined) delete (globalThis as { window?: Window }).window;
+    else (globalThis as { window?: Window }).window = prevWin;
     if (prevDocCtor === undefined) delete (globalThis as { Document?: typeof Document }).Document;
     else (globalThis as { Document?: typeof Document }).Document = prevDocCtor;
     if (prevShadowCtor === undefined) delete (globalThis as { ShadowRoot?: typeof ShadowRoot }).ShadowRoot;
