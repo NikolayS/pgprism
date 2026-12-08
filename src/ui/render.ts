@@ -854,14 +854,18 @@ export function renderPlan(
         rightTools.appendChild(searchInput);
       }
 
-      if (view === 'table' || view === 'tree' || view === 'flame') {
-        rightTools.appendChild(h('span', { className: 'pgp-sep', 'aria-hidden': 'true' }));
+      if (currentOpts.showCopyForLlm !== false) {
+        if (view === 'table' || view === 'tree' || view === 'flame') {
+          rightTools.appendChild(h('span', { className: 'pgp-sep', 'aria-hidden': 'true' }));
+        }
+        rightTools.appendChild(
+          makeCopyButton('Copy for LLM', () => formatForLLM(parsed), 'Copy Markdown summary for coding agents')
+        );
       }
-      rightTools.appendChild(
-        makeCopyButton('Copy for LLM', () => formatForLLM(parsed), 'Copy Markdown summary for coding agents')
-      );
 
-      rootEl.appendChild(h('div', { className: 'pgp-toolbar' }, viewBtns, rightTools));
+      rootEl.appendChild(
+        h('div', { className: 'pgp-toolbar' }, viewBtns, rightTools.childNodes.length > 0 ? rightTools : null)
+      );
     }
 
     const selectedNode = findNode(parsed.plan, selectedId);

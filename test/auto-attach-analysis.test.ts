@@ -7,6 +7,7 @@ import {
   isLikelyExplainPlan,
   jsonToText,
   parsePlan,
+  PgPlanElement,
   renderPlan,
   type PlanState,
 } from '../src/index';
@@ -411,6 +412,98 @@ test('showThemeToggle: false hides the Light/Dark mode button; it is shown by de
   } finally {
     if (prevDoc === undefined) delete (globalThis as { document?: Document }).document;
     else (globalThis as { document?: Document }).document = prevDoc;
+  }
+});
+
+test('showCopyForLlm: false and copy-for-llm="false" hide the Copy for LLM button; it is shown by default', () => {
+  const html = makeFakeEl('html', { 'data-theme': 'dark' });
+  const body = makeFakeEl('body');
+  html.appendChild(body);
+  const prevDoc = (globalThis as { document?: Document }).document;
+  const prevDocCtor = (globalThis as { Document?: typeof Document }).Document;
+  const prevShadowCtor = (globalThis as { ShadowRoot?: typeof ShadowRoot }).ShadowRoot;
+  class FakeDocument {}
+  class FakeShadowRoot {}
+  (globalThis as { Document?: typeof Document }).Document = FakeDocument as unknown as typeof Document;
+  (globalThis as { ShadowRoot?: typeof ShadowRoot }).ShadowRoot = FakeShadowRoot as unknown as typeof ShadowRoot;
+  (globalThis as { document?: Document }).document = {
+    documentElement: html,
+    body,
+    createElement: (tag: string) => makeFakeEl(tag),
+    createElementNS: (_ns: string, tag: string) => makeFakeEl(tag),
+    createTextNode: (txt: string) => makeFakeEl('#text', {}, txt),
+  } as unknown as Document;
+  const texts = (el: FakeEl): string[] =>
+    el.tagName === '#TEXT' ? [el.textContent] : el.children.flatMap((c) => texts(c));
+  const find = (el: FakeEl, pred: (e: FakeEl) => boolean): FakeEl | undefined =>
+    pred(el) ? el : el.children.map((c) => find(c, pred)).find(Boolean);
+  const plan = `Seq Scan on users  (cost=0.00..31.00 rows=550 width=32) (actual time=0.012..0.089 rows=550 loops=1)
+  Buffers: shared hit=12`;
+  const mount = (opts: { showCopyForLlm?: boolean }) => {
+    const container = makeFakeEl('div');
+    body.appendChild(container);
+    const handle = renderPlan(container as unknown as HTMLElement, plan, { useShadow: false, injectStyles: false, ...opts });
+    return { container, handle };
+  };
+  const mountEl = (attrs: Record<string, string>) => {
+    assert.ok(PgPlanElement.observedAttributes.includes('copy-for-llm'));
+    const el = new PgPlanElement();
+    const fake = makeFakeEl('pg-plan', attrs);
+    Object.defineProperties(el, Object.getOwnPropertyDescriptors(fake));
+    let sr: FakeEl | null = null;
+    Object.defineProperty(el, 'shadowRoot', { get: () => sr });
+    (el as unknown as { attachShadow: () => FakeEl }).attachShadow = () => {
+      sr = makeFakeEl('#shadow-root');
+      Object.setPrototypeOf(sr, FakeShadowRoot.prototype);
+      return sr;
+    };
+    body.appendChild(el as unknown as FakeEl);
+    el.connectedCallback();
+    return { el, getShadow: () => sr! };
+  };
+  try {
+    const shown = mount({});
+    assert.ok(texts(shown.container).includes('Copy for LLM'));
+    assert.ok(find(shown.container, (e) => e.classList.contains('pgp-sep')));
+
+    const hidden = mount({ showCopyForLlm: false });
+    const hiddenTexts = texts(hidden.container);
+    assert.ok(hiddenTexts.includes('Table') && hiddenTexts.includes('Hot path'), 'toolbar still rendered');
+    assert.ok(!hiddenTexts.includes('Copy for LLM'));
+    assert.ok(!find(hidden.container, (e) => e.classList.contains('pgp-sep')), 'no trailing separator when hidden');
+
+    // Preserved across update({}) and view switches, and restored when set back to true
+    hidden.handle.update(plan, {});
+    assert.ok(!texts(hidden.container).includes('Copy for LLM'));
+    hidden.handle.setView('text');
+    assert.ok(!texts(hidden.container).includes('Copy for LLM'));
+    assert.equal(find(hidden.container, (e) => e.classList.contains('pgp-toolbar'))?.children.length, 1);
+    hidden.handle.update(plan, { view: 'table', showCopyForLlm: true });
+    assert.ok(texts(hidden.container).includes('Copy for LLM'));
+
+    const elDefault = mountEl({ plan });
+    assert.ok(texts(elDefault.getShadow()).includes('Copy for LLM'));
+
+    const elHidden = mountEl({ plan, 'copy-for-llm': 'false' });
+    assert.ok(!texts(elHidden.getShadow()).includes('Copy for LLM'));
+    (elHidden.el as unknown as FakeEl).setAttribute('copy-for-llm', 'true');
+    elHidden.el.attributeChangedCallback('copy-for-llm', 'false', 'true');
+    assert.ok(texts(elHidden.getShadow()).includes('Copy for LLM'));
+    (elHidden.el as unknown as FakeEl).setAttribute('copy-for-llm', 'false');
+    elHidden.el.attributeChangedCallback('copy-for-llm', 'true', 'false');
+    assert.ok(!texts(elHidden.getShadow()).includes('Copy for LLM'));
+
+    shown.handle.destroy();
+    hidden.handle.destroy();
+    elDefault.el.disconnectedCallback();
+    elHidden.el.disconnectedCallback();
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as { document?: Document }).document;
+    else (globalThis as { document?: Document }).document = prevDoc;
+    if (prevDocCtor === undefined) delete (globalThis as { Document?: typeof Document }).Document;
+    else (globalThis as { Document?: typeof Document }).Document = prevDocCtor;
+    if (prevShadowCtor === undefined) delete (globalThis as { ShadowRoot?: typeof ShadowRoot }).ShadowRoot;
+    else (globalThis as { ShadowRoot?: typeof ShadowRoot }).ShadowRoot = prevShadowCtor;
   }
 });
 
