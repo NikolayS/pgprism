@@ -122,3 +122,227 @@ test('Diagnostics engine flags spills, lossy bitmaps, disabled nodes, misestimat
   ];
   assert.ok(diagnosePlan(parsePlan(noBufPlan)).some((d) => d.code === 'no-buffers'));
 });
+
+test('Diagnostics suppresses false-positive row-misestimate on Limit-capped Sort and top-N heapsort', () => {
+  const limitTopN = [
+    {
+      Plan: {
+        'Node Type': 'Limit',
+        'Parallel Aware': false,
+        'Startup Cost': 2500,
+        'Total Cost': 2500.5,
+        'Plan Rows': 50,
+        'Plan Width': 16,
+        'Actual Startup Time': 12,
+        'Actual Total Time': 12.1,
+        'Actual Rows': 50,
+        'Actual Loops': 1,
+        'Shared Hit Blocks': 400,
+        Plans: [
+          {
+            'Node Type': 'Sort',
+            'Parent Relationship': 'Outer',
+            'Parallel Aware': false,
+            'Startup Cost': 2500,
+            'Total Cost': 2750,
+            'Plan Rows': 100000,
+            'Plan Width': 16,
+            'Actual Startup Time': 12,
+            'Actual Total Time': 12.05,
+            'Actual Rows': 50,
+            'Actual Loops': 1,
+            'Sort Key': ['created_at DESC'],
+            'Sort Method': 'top-N heapsort',
+            'Sort Space Used': 29,
+            'Sort Space Type': 'Memory',
+            'Shared Hit Blocks': 400,
+            Plans: [
+              {
+                'Node Type': 'Seq Scan',
+                'Parent Relationship': 'Outer',
+                'Parallel Aware': false,
+                'Relation Name': 'events',
+                Alias: 'events',
+                'Startup Cost': 0,
+                'Total Cost': 1500,
+                'Plan Rows': 100000,
+                'Plan Width': 16,
+                'Actual Startup Time': 0.01,
+                'Actual Total Time': 8,
+                'Actual Rows': 100000,
+                'Actual Loops': 1,
+                'Shared Hit Blocks': 400,
+              },
+            ],
+          },
+        ],
+      },
+      'Execution Time': 12.2,
+    },
+  ];
+  const topNDiags = diagnosePlan(parsePlan(limitTopN));
+  assert.equal(
+    topNDiags.filter((d) => d.code === 'row-misestimate').length,
+    0,
+    `expected no row-misestimate for Limit -> top-N heapsort, got: ${JSON.stringify(topNDiags)}`
+  );
+
+  // Limit -> Incremental Sort (overestimated because Limit stops early) is also suppressed
+  const limitIncrementalSort = [
+    {
+      Plan: {
+        'Node Type': 'Limit',
+        'Parallel Aware': false,
+        'Startup Cost': 1,
+        'Total Cost': 50,
+        'Plan Rows': 50,
+        'Plan Width': 8,
+        'Actual Startup Time': 0.5,
+        'Actual Total Time': 2,
+        'Actual Rows': 50,
+        'Actual Loops': 1,
+        'Shared Hit Blocks': 10,
+        Plans: [
+          {
+            'Node Type': 'Incremental Sort',
+            'Parent Relationship': 'Outer',
+            'Parallel Aware': false,
+            'Startup Cost': 1,
+            'Total Cost': 1000,
+            'Plan Rows': 10000,
+            'Plan Width': 8,
+            'Actual Startup Time': 0.5,
+            'Actual Total Time': 1.9,
+            'Actual Rows': 50,
+            'Actual Loops': 1,
+            'Sort Key': ['a', 'b'],
+            'Presorted Key': ['a'],
+            'Shared Hit Blocks': 10,
+          },
+        ],
+      },
+      'Execution Time': 2.1,
+    },
+  ];
+  assert.equal(
+    diagnosePlan(parsePlan(limitIncrementalSort)).filter((d) => d.code === 'row-misestimate').length,
+    0
+  );
+
+  // Non-Limit quicksort overestimation still fires row-misestimate
+  const regularSort = [
+    {
+      Plan: {
+        'Node Type': 'Sort',
+        'Parallel Aware': false,
+        'Startup Cost': 100,
+        'Total Cost': 200,
+        'Plan Rows': 100000,
+        'Plan Width': 8,
+        'Actual Startup Time': 5,
+        'Actual Total Time': 10,
+        'Actual Rows': 50,
+        'Actual Loops': 1,
+        'Sort Key': ['a'],
+        'Sort Method': 'quicksort',
+        'Sort Space Used': 25,
+        'Sort Space Type': 'Memory',
+        'Shared Hit Blocks': 20,
+      },
+      'Execution Time': 10.1,
+    },
+  ];
+  assert.equal(
+    diagnosePlan(parsePlan(regularSort)).filter((d) => d.code === 'row-misestimate').length,
+    1
+  );
+
+  // Limit -> Sort underestimation still fires row-misestimate
+  const limitUnderestimatedSort = [
+    {
+      Plan: {
+        'Node Type': 'Limit',
+        'Parallel Aware': false,
+        'Startup Cost': 1,
+        'Total Cost': 10,
+        'Plan Rows': 50,
+        'Plan Width': 8,
+        'Actual Startup Time': 1,
+        'Actual Total Time': 5,
+        'Actual Rows': 50,
+        'Actual Loops': 1,
+        'Shared Hit Blocks': 10,
+        Plans: [
+          {
+            'Node Type': 'Sort',
+            'Parent Relationship': 'Outer',
+            'Parallel Aware': false,
+            'Startup Cost': 1,
+            'Total Cost': 10,
+            'Plan Rows': 1,
+            'Plan Width': 8,
+            'Actual Startup Time': 1,
+            'Actual Total Time': 4.9,
+            'Actual Rows': 50,
+            'Actual Loops': 1,
+            'Sort Method': 'top-N heapsort',
+            'Shared Hit Blocks': 10,
+          },
+        ],
+      },
+      'Execution Time': 5.1,
+    },
+  ];
+  const underDiags = diagnosePlan(parsePlan(limitUnderestimatedSort)).filter((d) => d.code === 'row-misestimate');
+  assert.equal(underDiags.length, 1);
+  assert.equal(underDiags[0]!.detail, 'Expected 1 row total, got 50.');
+});
+
+test('Diagnostics suppresses 1-vs-0 noise, caps small zero-row estimates at low severity, and pluralizes rows', () => {
+  const makeScan = (planRows: number, actualRows: number) => [
+    {
+      Plan: {
+        'Node Type': 'Index Scan',
+        'Parallel Aware': false,
+        'Index Name': 'users_email_idx',
+        'Relation Name': 'users',
+        Alias: 'users',
+        'Startup Cost': 0.42,
+        'Total Cost': 8.44,
+        'Plan Rows': planRows,
+        'Plan Width': 16,
+        'Actual Startup Time': 0.05,
+        'Actual Total Time': 10,
+        'Actual Rows': actualRows,
+        'Actual Loops': 1,
+        'Shared Hit Blocks': 4,
+      },
+      'Execution Time': 10.1,
+    },
+  ];
+
+  // Estimated 1, Actual 0 -> suppressed (Postgres floors planner estimates at 1 row)
+  assert.equal(
+    diagnosePlan(parsePlan(makeScan(1, 0))).filter((d) => d.code === 'row-misestimate').length,
+    0
+  );
+
+  // Estimated 25, Actual 0 -> low severity (not escalated to high by Infinity) + accurate pluralization
+  const est25 = diagnosePlan(parsePlan(makeScan(25, 0))).filter((d) => d.code === 'row-misestimate');
+  assert.equal(est25.length, 1);
+  assert.equal(est25[0]!.severity, 'low');
+  assert.equal(est25[0]!.title, 'Estimated 25 rows, returned 0');
+  assert.equal(est25[0]!.detail, 'Expected 25 rows total, got 0.');
+  assert.equal(est25[0]!.metric, '25 vs 0');
+
+  // Estimated 1, Actual 500 -> singular "1 row" in detail
+  const est1Under = diagnosePlan(parsePlan(makeScan(1, 500))).filter((d) => d.code === 'row-misestimate');
+  assert.equal(est1Under.length, 1);
+  assert.equal(est1Under[0]!.detail, 'Expected 1 row total, got 500.');
+
+  // Estimated 500, Actual 0 with high share -> still high severity
+  const est500 = diagnosePlan(parsePlan(makeScan(500, 0))).filter((d) => d.code === 'row-misestimate');
+  assert.equal(est500.length, 1);
+  assert.equal(est500[0]!.severity, 'high');
+  assert.equal(est500[0]!.title, 'Estimated 500 rows, returned 0');
+});

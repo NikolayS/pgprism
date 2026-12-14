@@ -27,17 +27,19 @@ export function renderFlameView(parsed: ParsedExplain, opts: FlameViewOpts): HTM
   const q = opts.search.trim().toLowerCase();
 
   const useTime = opts.metric === 'exclusiveTime' || opts.metric === 'inclusiveTime';
-  const denom = useTime
-    ? parsed.effectiveTotalTimeMs || 1
+  const rawDenom = useTime
+    ? parsed.effectiveTotalTimeMs
     : opts.metric === 'buffers'
-      ? parsed.effectiveTotalBufferBlocks || parsed.maxNodeBufferBlocks || 1
+      ? parsed.effectiveTotalBufferBlocks || parsed.maxNodeBufferBlocks
       : opts.metric === 'diskReads'
-        ? parsed.effectiveTotalDiskBlocks || parsed.maxNodeDiskBlocks || 1
+        ? parsed.effectiveTotalDiskBlocks || parsed.maxNodeDiskBlocks
         : opts.metric === 'ioTime'
-          ? parsed.effectiveTotalIoMs || parsed.maxNodeIoMs || 1
+          ? parsed.effectiveTotalIoMs || parsed.maxNodeIoMs
           : opts.metric === 'rows'
-            ? parsed.maxNodeRows || 1
-            : parsed.effectiveTotalCost || parsed.maxNodeCost || 1;
+            ? parsed.maxNodeRows
+            : parsed.effectiveTotalCost || parsed.maxNodeCost;
+  const hasAxis = rawDenom > 0;
+  const denom = rawDenom || 1;
 
   const spans: FlameSpan[] = [];
 
@@ -52,7 +54,7 @@ export function renderFlameView(parsed: ParsedExplain, opts: FlameViewOpts): HTM
       };
     }
     if (opts.metric === 'buffers') {
-      const pct = parsed.effectiveTotalBufferBlocks > 0 ? (n.totalBufferBlocks / denom) * 100 : 0;
+      const pct = hasAxis ? (n.totalBufferBlocks / denom) * 100 : 0;
       return {
         incl: n.totalBufferBlocks,
         excl: n.exclusiveBufferBlocks,
@@ -61,8 +63,7 @@ export function renderFlameView(parsed: ParsedExplain, opts: FlameViewOpts): HTM
       };
     }
     if (opts.metric === 'diskReads') {
-      const hasDisk = parsed.effectiveTotalDiskBlocks > 0 || parsed.maxNodeDiskBlocks > 0;
-      const pct = hasDisk ? (n.totalDiskBlocks / denom) * 100 : 0;
+      const pct = hasAxis ? (n.totalDiskBlocks / denom) * 100 : 0;
       return {
         incl: n.totalDiskBlocks,
         excl: n.exclusiveDiskBlocks,
@@ -72,7 +73,7 @@ export function renderFlameView(parsed: ParsedExplain, opts: FlameViewOpts): HTM
     }
     if (opts.metric === 'ioTime') {
       const tot = (n.ioTimings?.totalReadMs ?? 0) + (n.ioTimings?.totalWriteMs ?? 0);
-      const pct = parsed.effectiveTotalIoMs > 0 ? (tot / denom) * 100 : 0;
+      const pct = hasAxis ? (tot / denom) * 100 : 0;
       return {
         incl: tot,
         excl: n.exclusiveIoMs,
@@ -134,28 +135,28 @@ export function renderFlameView(parsed: ParsedExplain, opts: FlameViewOpts): HTM
 
   walk(parsed.plan, 0);
 
-  const hasAxis =
-    useTime
-      ? parsed.effectiveTotalTimeMs > 0
-      : opts.metric === 'buffers'
-        ? parsed.effectiveTotalBufferBlocks > 0
-        : opts.metric === 'diskReads'
-          ? parsed.effectiveTotalDiskBlocks > 0
-          : opts.metric === 'ioTime'
-            ? parsed.effectiveTotalIoMs > 0
-            : true;
+  const rowsEnd = formatCompactCount(denom);
+  const axisEnd = useTime
+    ? formatMs(denom)
+    : opts.metric === 'buffers' || opts.metric === 'diskReads'
+      ? formatBlocks(denom)
+      : opts.metric === 'ioTime'
+        ? formatMs(denom)
+        : opts.metric === 'rows'
+          ? `${rowsEnd} ${rowsEnd === '1' ? 'row' : 'rows'}`
+          : denom.toFixed(0);
 
-  const axisEnd = !hasAxis
-    ? '0'
-    : useTime
-      ? formatMs(parsed.effectiveTotalTimeMs)
-      : opts.metric === 'buffers' || opts.metric === 'diskReads'
-        ? formatBlocks(denom)
+  const emptyAxisLabel = useTime
+    ? 'No timing data'
+    : opts.metric === 'buffers'
+      ? 'No BUFFERS data'
+      : opts.metric === 'diskReads'
+        ? '0 B disk reads'
         : opts.metric === 'ioTime'
-          ? formatMs(denom)
+          ? 'No I/O timing data (track_io_timing)'
           : opts.metric === 'rows'
-            ? `${formatCompactCount(denom)} rows`
-            : denom.toFixed(0);
+            ? '0 rows'
+            : 'No cost data';
 
   const metricNoun =
     useTime
@@ -175,13 +176,19 @@ export function renderFlameView(parsed: ParsedExplain, opts: FlameViewOpts): HTM
       'div',
       { className: 'pgp-flame-axis' },
       h('span', null, `Plan node (orange = self ${metricNoun}, grey = subtree)`),
-      h(
-        'div',
-        { className: 'pgp-flame-ticks' },
-        h('span', null, '0'),
-        h('span', null, '50%'),
-        h('span', null, axisEnd)
-      ),
+      hasAxis
+        ? h(
+            'div',
+            { className: 'pgp-flame-ticks' },
+            h('span', null, '0'),
+            h('span', null, '50%'),
+            h('span', null, axisEnd)
+          )
+        : h(
+            'div',
+            { className: 'pgp-flame-ticks pgp-flame-ticks-empty' },
+            h('span', null, emptyAxisLabel)
+          ),
       h('span', { style: { textAlign: 'right' } }, 'Self (subtree %)')
     )
   );

@@ -4,12 +4,17 @@ import { formatBlocks, formatCompactCount, formatFactor, formatKbAsIec, formatMs
 
 const SEV_WEIGHT = { high: 0, med: 1, low: 2 };
 
+function formatRowCount(n: number): string {
+  const formatted = formatCompactCount(n);
+  return `${formatted} ${formatted === '1' ? 'row' : 'rows'}`;
+}
+
 export function diagnosePlan(parsed: ParsedExplain): Diagnostic[] {
   const out: Diagnostic[] = [];
   let seq = 0;
   const add = (d: Omit<Diagnostic, 'id'>) => out.push({ id: `diag-${seq++}`, ...d });
 
-  const walk = (node: PlanNode) => {
+  const walk = (node: PlanNode, parent?: PlanNode) => {
     const share = node.pctExclusiveTime;
 
     // 1. Disabled planner node (PG 18+)
@@ -26,24 +31,37 @@ export function diagnosePlan(parsed: ParsedExplain): Diagnostic[] {
     }
 
     // 2. Row estimation mismatch (>= 10x on meaningful nodes)
+    const isLimitCappedSort =
+      node.rowEstimateDirection === 'over' &&
+      (Boolean(node.sortMethod?.toLowerCase().includes('top-n')) ||
+        (parent?.nodeType === 'Limit' &&
+          (node.nodeType === 'Sort' || node.nodeType === 'Incremental Sort')));
     if (
       parsed.isAnalyze &&
       !node.neverExecuted &&
+      !isLimitCappedSort &&
       node.rowEstimateFactor >= 10 &&
+      Math.max(node.totalPlanRows, node.totalActualRows) >= 10 &&
       (node.totalActualRows >= 100 || node.totalPlanRows >= 100 || share >= 2)
     ) {
       const dir = node.rowEstimateDirection === 'under' ? 'underestimated' : 'overestimated';
       const isZero = !Number.isFinite(node.rowEstimateFactor);
       const metricLbl = isZero
-        ? `${formatCompactCount(node.totalPlanRows)} vs 0`
+        ? `${formatCompactCount(node.totalPlanRows)} vs ${formatCompactCount(node.totalActualRows)}`
         : formatFactor(node.rowEstimateFactor);
+      const severity: Diagnostic['severity'] =
+        isZero && node.totalActualRows === 0 && node.totalPlanRows < 100
+          ? 'low'
+          : node.rowEstimateFactor >= 100 && (share >= 5 || node.totalActualRows >= 1000)
+            ? 'high'
+            : 'med';
       add({
-        severity: node.rowEstimateFactor >= 100 && (share >= 5 || node.totalActualRows >= 1000) ? 'high' : 'med',
+        severity,
         code: 'row-misestimate',
         title: isZero
-          ? `Estimated ${formatCompactCount(node.totalPlanRows)} rows, returned ${formatCompactCount(node.totalActualRows)}`
+          ? `Estimated ${formatRowCount(node.totalPlanRows)}, returned ${formatCompactCount(node.totalActualRows)}`
           : `Row estimate ${dir} by ${formatFactor(node.rowEstimateFactor)}`,
-        detail: `Expected ${formatCompactCount(node.totalPlanRows)} rows total, got ${formatCompactCount(node.totalActualRows)}.`,
+        detail: `Expected ${formatRowCount(node.totalPlanRows)} total, got ${formatCompactCount(node.totalActualRows)}.`,
         nodeId: node.id,
         nodeTitle: node.displayTitle,
         metric: metricLbl,
@@ -193,7 +211,7 @@ export function diagnosePlan(parsed: ParsedExplain): Diagnostic[] {
       });
     }
 
-    for (const c of node.plans) walk(c);
+    for (const c of node.plans) walk(c, node);
   };
 
   walk(parsed.plan);
