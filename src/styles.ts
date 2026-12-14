@@ -791,7 +791,7 @@ export const PGPRISM_CSS = `
 }
 .pgp-flame-axis {
   display: grid;
-  grid-template-columns: minmax(150px, 34%) minmax(120px, 1fr) minmax(96px, auto);
+  grid-template-columns: minmax(150px, 34%) minmax(120px, 1fr) 128px;
   gap: 10px;
   align-items: center;
   padding: 2px 4px 7px;
@@ -808,9 +808,18 @@ export const PGPRISM_CSS = `
   font-variant-numeric: tabular-nums;
   font-weight: 500;
 }
+.pgp-flame-ticks-empty {
+  justify-content: center;
+  font-family: var(--pgp-sans);
+  font-weight: 400;
+  color: var(--pgp-ink-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .pgp-flame-row {
   display: grid;
-  grid-template-columns: minmax(150px, 34%) minmax(120px, 1fr) minmax(96px, auto);
+  grid-template-columns: minmax(150px, 34%) minmax(120px, 1fr) 128px;
   gap: 10px;
   align-items: center;
   padding: 6px 4px;
@@ -875,11 +884,14 @@ export const PGPRISM_CSS = `
   border-radius: 1px;
 }
 .pgp-flame-val {
+  min-width: 0;
   text-align: right;
   font-family: var(--pgp-mono);
   font-variant-numeric: tabular-nums;
   font-size: 11.5px;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 /* Text / JSON View */
 .pgp-code-wrap {
@@ -1048,7 +1060,7 @@ export const PGPRISM_CSS = `
 @container (max-width: 600px) {
   .pgp-diag-preview { display: none; }
   .pgp-flame-axis, .pgp-flame-row {
-    grid-template-columns: minmax(110px, 42%) minmax(70px, 1fr) auto;
+    grid-template-columns: minmax(110px, 42%) minmax(70px, 1fr) 92px;
     gap: 6px;
   }
   /* Phone: keep the metric column next to the node name; the rest scrolls sideways */
