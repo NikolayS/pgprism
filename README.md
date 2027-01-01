@@ -160,6 +160,27 @@ const fullMarkdown = formatForLLM(planInput);
 const nodeMarkdown = formatForLLM(planInput, { nodeId: 'n3' });
 ```
 
+## Compare plans (unreleased)
+
+Build with `npm run build` and open `demo/index.html`. Expand **Paste or compare EXPLAIN plans** and choose **Compare movie samples**, or paste two plans. For repeated runs, put `---` on its own line between plans on each side. All processing stays in the browser.
+
+```ts
+import { comparePlans, formatComparisonForLLM, renderPlan } from 'pgprism';
+
+const comparison = comparePlans(before, after);
+const markdown = formatComparisonForLLM(comparison);
+const handle = renderPlan(container, after, { compareWith: before });
+
+// Use explicit run lists because a single FORMAT JSON plan is already an array.
+handle.update({ runs: afterRuns }, { compareWith: { runs: beforeRuns } });
+handle.update(after, { compareWith: undefined }); // return to one plan
+```
+
+- Inspect **Before** or **After**, or select a change to open its node. `handle.getState().comparisonSide` identifies the active plan. `showCopyForLlm: false` also hides the comparison copy button.
+- **Shared visits** counts shared hits plus reads, expressed in bytes at 8 KiB per visit. Pages can be visited repeatedly. A dash means a value was unavailable. Check result equivalence separately even if row counts match.
+- Timing uses the reported execution time. With three or more timed runs per side the summary checks whether the observed ranges overlap. This is a descriptive check. Control cache state, load and parameters when collecting plans. Counters and findings come from the middle run by time (upper middle for even samples), or the first run if timing is incomplete.
+- Node matching uses tree positions and unique relation/alias or operator matches. A changed join order or duplicate scans can yield ambiguous additions and removals. Resolved and new refer to findings in the selected plans. Differences in ANALYZE, node timing or buffer coverage disable the finding comparison.
+
 ## Views and the `BUFFERS`-first default
 
 `metric="auto"` (the default) treats page work as primary:
@@ -184,6 +205,8 @@ You can switch metrics dynamically (`buffers`, `diskReads`, `exclusiveTime`, `in
 - **Node Inspector**: exclusive vs subtree buffer hit ratios, worker tables, clickable **Plan links** to jump directly to `CTE` / `SubPlan` / `InitPlan` targets, and `Copy node`.
 - **Diagnostics**: flags row misestimates (`>= 10x`), filter discards (`>= 80%`), temp spills, lossy bitmaps, index-only heap fetches, worker shortfalls, `Memoize` cache misses, disabled nodes, high JIT share, and missing `BUFFERS`.
 
+The diagnostic list ranks findings within severity by time or buffer share. It distinguishes join filter rejections, expensive triggers and likely deep offsets. Plain `EXPLAIN` can flag **Estimated** repeated probes. Row warnings account for early termination, unavailable bitmap counts, rounded averages and inherited discrepancies. The raw ratio remains available alongside `rowEstimateNote`. For materialized CTEs with several readers, the busiest executed scan approximates where the producer ran.
+
 ## Supported Postgres 15–19 features
 
 - **Execution model**: parallel `Gather` / `Gather Merge` wall-clock concurrency, lazy `CTE` `InitPlan` accounting, `(never executed)` dimming/filtering, `TIMING OFF`, `COSTS OFF`, and exact 19-digit signed 64-bit `Query Identifier` preservation from JSON strings.
@@ -206,5 +229,7 @@ PGHOST=127.0.0.1 PGUSER=postgres PGPASSWORD=postgres npm run test:psql
 ```
 
 `pgPrism` draws design and Postgres-engineering inspiration from [Dalibo PEV2](https://github.com/dalibo/pev2), [depesz](https://explain.depesz.com/), Datadog query plans, [pgMustard](https://www.pgmustard.com/), and [explain.tensor.ru](https://explain.tensor.ru/), along with JSON-to-text formatting patterns from [Joe (`pgexplain`)](https://gitlab.com/postgres-ai/joe).
+
+[pgwhy](https://github.com/Nebu0528/pgwhy) inspired the diagnostics and comparison workflow. Its CTE regression plan is included under the [MIT license](test/fixtures/pgwhy/LICENSE-MIT).
 
 Apache-2.0 license.

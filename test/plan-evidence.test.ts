@@ -82,6 +82,15 @@ test('leading wildcards, joined pairs, slow triggers and impact ranking', () => 
   assert.doesNotMatch(findings({ ...scan, Filter: "(name ~~ 'bike%')" })[0]!.detail, /pg_trgm/);
 });
 
+test('text constraint triggers keep the constraint name and foreign key hint', () => {
+  const txt = `Delete on orders  (cost=0.00..1.00 rows=0 width=0) (actual time=0.010..0.010 rows=0 loops=1)
+Trigger for constraint items_fk on orders: time=10.000 calls=3
+Execution Time: 12.000 ms`;
+  const d = analyzePlan(txt).diagnostics.find(x => x.code === 'slow-trigger');
+  assert.equal(d?.metric, 'items_fk');
+  assert.match(d!.detail, /referencing columns/);
+});
+
 test('estimated repeats distinguish a potentially correlated subplan from a hashed lookup', () => {
   const input = `Seq Scan on t  (cost=0.00..9000.00 rows=2000 width=4)
   Filter: (SubPlan 1)
@@ -93,4 +102,10 @@ test('estimated repeats distinguish a potentially correlated subplan from a hash
   ->  Seq Scan on t  (cost=0.00..50.00 rows=2000 width=4)
   ->  Seq Scan on x  (cost=0.00..2.00 rows=1 width=4)`;
   assert.equal(analyzePlan(nested).diagnostics[0]!.code, 'estimated-repeats');
+});
+
+test('rounded zero over hundreds of loops is not evidence of exactly zero rows', () => {
+  const scan = { ...node('Index Scan', 1, 0), 'Actual Loops': 536 };
+  assert.deepEqual(findings(scan), []);
+  assert.match(formatForLLM({ Plan: scan }, { nodeId: 'n0' }), /round to zero/);
 });

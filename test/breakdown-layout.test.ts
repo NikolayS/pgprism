@@ -1047,3 +1047,72 @@ test('Embedded 1000px container fits parallel join table without horizontal over
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('comparison demo links both plan trees, switches back to single mode and handles narrow embeds', async t => {
+  const chrome = findChromeBinary();
+  const bundle = resolveBrowserBundle();
+  if (!chrome || !bundle) {
+    if (process.env.CI) assert.fail('Chrome and the browser build are required');
+    t.skip('Chrome or browser build unavailable');
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'pgprism-compare-'));
+  try {
+    const page = join(dir, 'compare.html');
+    const js = readFileSync(bundle, 'utf8').replace(/<\/script>/gi, '<\\/script>');
+    const demo = readFileSync('demo/index.html', 'utf8').replace(
+      /<!-- pgprism:inline-bundle:start -->[\s\S]*?<!-- pgprism:inline-bundle:end -->/,
+      () => `<script>${js}</script>`);
+    const check = `<pre id="results"></pre><script>
+      const byId = id => document.getElementById(id);
+      const result = [];
+      try {
+        byId('pasteDetails').open = true;
+        byId('compareSampleBtn').click();
+        const host = byId('comparison');
+        const sr = host.shadowRoot;
+        const q = s => sr.querySelector(s);
+        result.push(q('.pgp-compare').textContent.includes('737 MiB'), byId('viewer').hidden);
+        q('.pgp-compare summary').click();
+        for (const side of ['before', 'after']) {
+          const link = q('.pgp-change button[aria-label^="Open ' + side + '"]');
+          const title = link.textContent;
+          link.click();
+          result.push(q('.pgp-insp-title').textContent === title, q('.pgp-compare details').open);
+        }
+        for (const width of [320, 680, 1100]) {
+          host.style.width = width + 'px';
+          const panel = q('.pgp-compare');
+          result.push(panel.scrollWidth <= panel.clientWidth + 1);
+        }
+        for (const id of ['planInput', 'afterInput']) {
+          byId(id).value = Array(3).fill(byId(id).value).join('\\n---\\n');
+        }
+        byId('compareBtn').click();
+        result.push(q('.pgp-compare').textContent.includes('3 runs'));
+        byId('planInput').value = byId('planInput').value.split('\\n---\\n')[0];
+        byId('afterInput').value = 'invalid';
+        byId('compareBtn').click();
+        result.push(!!byId('pasteErr').textContent, !!q('.pgp-compare'));
+        byId('applyPlanBtn').click();
+        result.push(!byId('viewer').hidden && host.hidden);
+        const a = byId('planInput').value;
+        const handle = pgprism.renderPlan(host, a, { compareWith: a, showCopyForLlm:false, theme:'light' });
+        result.push(!q('.pgp-compare .pgp-btn-action'), handle.getState().comparisonSide === 'after');
+        q('.pgp-compare button').click();
+        result.push(handle.getState().comparisonSide === 'before');
+        handle.update(a, { compareWith: undefined });
+        result.push(!q('.pgp-compare'), handle.getState().comparisonSide === undefined);
+        handle.destroy();
+        result.push(!q('.pgp-root'));
+      } catch (e) { result.push(String(e), byId('pasteErr').textContent); }
+      byId('results').textContent = JSON.stringify(result);
+    </script>`;
+    writeFileSync(page, demo.replace('</body>', () => check + '</body>'));
+    const dom = await dumpDomWithRetry(chrome, page, dir);
+    const data = /<pre id="results">([\s\S]*?)<\/pre>/.exec(dom)?.[1];
+    assert.deepEqual(JSON.parse(data || '[]'), Array(19).fill(true));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

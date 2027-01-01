@@ -153,6 +153,8 @@ export interface PlanNode {
 
   // Buffers (inclusive directly from PG, exclusive computed)
   buffers: BufferStats;
+  /** Distinguish missing counters from explicitly reported zeros. */
+  buffersRecorded?: boolean;
   exclusiveBuffers: BufferStats;
   totalBufferBlocks: number;
   exclusiveBufferBlocks: number;
@@ -382,12 +384,15 @@ export interface Diagnostic {
 }
 
 export interface PlanState {
+  comparisonSide?: 'before' | 'after';
   view: ViewMode;
   metric: MetricMode;
   selectedNodeId: string | null;
 }
 
 export interface RenderOptions {
+  /** Optional baseline. The primary input is the after plan. */
+  compareWith?: unknown;
   theme?: ThemeMode;
   view?: ViewMode;
   metric?: MetricMode | 'auto';

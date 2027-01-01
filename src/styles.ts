@@ -137,6 +137,57 @@ export const PGPRISM_CSS = `
   border-radius: 3px;
   color: var(--pgp-ink);
 }
+.pgp-compare {
+  padding: 12px 16px 0;
+  background: var(--pgp-surface);
+  border-bottom: 1px solid var(--pgp-line-strong);
+}
+.pgp-compare-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 0 10px;
+}
+.pgp-compare-head strong { margin-right: auto; font-size: 14px; }
+.pgp-compare-note { font-size: 12px; color: var(--pgp-ink-soft); margin-bottom: 8px; }
+.pgp-compare-warning { color: var(--pgp-warn); font-weight: 600; }
+.pgp-compare-scroll { overflow-x: auto; margin: 6px 0 10px; }
+.pgp-compare table {
+  border-collapse: collapse;
+  width: 100%;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.pgp-compare th, .pgp-compare td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--pgp-line);
+  text-align: right;
+}
+.pgp-compare td { font-family: var(--pgp-mono); }
+.pgp-compare th { font-weight: 500; color: var(--pgp-ink-soft); }
+.pgp-compare th:first-child { text-align: left; padding-left: 0; }
+.pgp-compare thead th { font-weight: 600; }
+.pgp-compare td.down { color: var(--pgp-ok); }
+.pgp-compare td.up { color: var(--pgp-danger); }
+.pgp-compare details { margin-bottom: 8px; }
+.pgp-compare summary { color: var(--pgp-blue); cursor: pointer; font-weight: 500; }
+.pgp-change-list { max-height: 260px; overflow: auto; padding: 6px 0; }
+.pgp-change-list > div { padding: 3px 0; }
+.pgp-change { display: grid; grid-template-columns: 1fr auto 1fr; gap: 8px; align-items: center; }
+.pgp-compare .pgp-change-list button {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+@container (max-width: 480px) {
+  .pgp-compare { padding: 8px 8px 0; }
+  .pgp-compare table { font-size: 11px; }
+  .pgp-compare th, .pgp-compare td { padding: 5px 3px; }
+  .pgp-compare th:first-child { white-space: normal; }
+}
 .pgp-diag {
   border-bottom: 1px solid var(--pgp-line);
   background: var(--pgp-bg);

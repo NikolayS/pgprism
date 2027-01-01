@@ -1,4 +1,6 @@
 export { autoAttach, isLikelyExplainPlan, upgradeDeclarativeElements } from './auto-attach';
+export { comparePlans, formatComparisonForLLM } from './compare';
+export type { ComparisonMetric, ComparisonSample, ComparisonSide, NodeChange, PlanComparison } from './compare';
 export { analyzePlan, diagnosePlan } from './diagnostics';
 export { formatForLLM, formatNodeForLLM } from './format-llm';
 export { jsonToText, parsedToText } from './json-to-text';

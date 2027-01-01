@@ -1,0 +1,78 @@
+import {
+  formatChange, formatComparisonForLLM, formatMetric, formatRange,
+  type ComparisonSide, type PlanComparison,
+} from '../compare';
+import { h, makeCopyButton } from './dom';
+
+export function renderComparisonPanel(
+  c: PlanComparison,
+  select: (side: ComparisonSide, id?: string) => void,
+  showCopy: boolean,
+  showDiagnostics: boolean
+) {
+  const header = h('div', { className: 'pgp-compare-head' }, h('strong', null, 'Plan comparison'));
+  if (showCopy) header.appendChild(makeCopyButton('Copy comparison for LLM', () => formatComparisonForLLM(c)));
+  const root = h('section', { className: 'pgp-compare', 'aria-label': 'Plan comparison' },
+    header, h('div', { className: 'pgp-compare-note' }, c.summary));
+  for (const text of c.warnings) root.appendChild(h('div', { className: 'pgp-compare-warning' }, text));
+
+  const body = h('tbody');
+  for (const m of c.metrics) {
+    const trend = m.unit === 'rows' || m.before === undefined || m.after === undefined || m.before === m.after
+      ? '' : m.after < m.before ? 'down' : 'up';
+    body.appendChild(h('tr', null, h('th', { scope: 'row' }, m.label),
+      h('td', null, formatMetric(m, 'before')), h('td', null, formatMetric(m, 'after')),
+      h('td', { className: trend }, formatChange(m))));
+  }
+  const head = h('tr', null, ...['Metric', 'Before', 'After', 'Change'].map(t => h('th', { scope: 'col' }, t)));
+  root.appendChild(h('div', { className: 'pgp-compare-scroll' },
+    h('table', null, h('thead', null, head), body)));
+  if (c.before.count + c.after.count > 2) {
+    root.appendChild(h('div', { className: 'pgp-compare-note' },
+      `Before: ${formatRange(c.before)}. After: ${formatRange(c.after)}. Counters and nodes show one representative run per side.`));
+  }
+
+  function link(side: ComparisonSide, id: string, text: string) {
+    const btn = h('button', { type: 'button', className: 'pgp-btn pgp-btn-sm',
+      'aria-label': `Open ${side} node ${id}: ${text}` }, text);
+    btn.addEventListener('click', () => select(side, id));
+    return btn;
+  }
+  showDiagnostics = showDiagnostics && c.comparable;
+  const details = h('details', null, h('summary', null,
+    `Plan changes (${c.changes.length})` +
+    (showDiagnostics ? ` · Resolved (${c.resolved.length}) · New (${c.introduced.length})` : '')));
+  const list = h('div', { className: 'pgp-change-list' });
+  for (const { before, after, reason } of c.changes) {
+    list.appendChild(h('div', { className: 'pgp-change' },
+      before ? link('before', before.id, before.displayTitle) : h('span', null, 'Added'),
+      reason === 'conditions' ? 'Conditions' : reason === 'moved' ? 'Moved' : '→', after ? link('after', after.id, after.displayTitle) : h('span', null, 'Removed')));
+  }
+  if (showDiagnostics) {
+    for (const d of c.resolved) list.appendChild(h('div', null, 'Resolved · ', link('before', d.nodeId, d.title)));
+    for (const d of c.introduced) list.appendChild(h('div', null, 'New · ', link('after', d.nodeId, d.title)));
+  }
+  if (list.childElementCount) {
+    details.appendChild(list);
+    root.appendChild(details);
+  } else root.appendChild(h('div', { className: 'pgp-compare-note' }, 'No plan changes detected.'));
+
+  const controls = h('div', { className: 'pgp-compare-head', role: 'group', 'aria-label': 'Plan to inspect' },
+    h('strong', null, 'Inspect plan'));
+  const buttons = (['before', 'after'] as const).map(side => {
+    const btn = h('button', { type: 'button' }, side === 'before' ? 'Before' : 'After');
+    btn.addEventListener('click', () => select(side));
+    controls.appendChild(btn);
+    return { btn, side };
+  });
+  root.appendChild(controls);
+  return {
+    root,
+    activate(active: ComparisonSide) {
+      for (const { btn, side } of buttons) {
+        btn.className = 'pgp-btn' + (active === side ? ' active' : '');
+        btn.setAttribute('aria-pressed', String(active === side));
+      }
+    },
+  };
+}

@@ -302,6 +302,15 @@
     padding: 0 12px 12px;
     border-top: 1px solid var(--line);
   }
+  .plan-pair {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+    gap: 12px;
+    padding-top: 12px;
+    font-size: 13px;
+  }
+  .plan-pair textarea { margin-top: 4px; }
+  #viewer[hidden], #copyLinkBtn[hidden] { display: none; }
   .paste-actions {
     display: flex;
     flex-wrap: wrap;
@@ -482,17 +491,24 @@
       </div>
 
       <details class="paste-box" id="pasteDetails">
-        <summary>Paste your own EXPLAIN (JSON or text)</summary>
+        <summary>Paste or compare EXPLAIN plans (JSON or text)</summary>
         <div class="paste-body">
-          <textarea id="planInput" placeholder="Paste the output of EXPLAIN (ANALYZE, BUFFERS), as text or FORMAT JSON..."></textarea>
+          <div class="plan-pair">
+            <label>Before<textarea id="planInput" placeholder="Paste an EXPLAIN plan…"></textarea></label>
+            <label>After (optional)<textarea id="afterInput" placeholder="Paste a second plan to compare…"></textarea></label>
+          </div>
+          <div class="sample-note">For repeated runs, separate plans with a line containing <code>---</code>.</div>
           <div class="paste-actions">
-            <button type="button" class="btn active" id="applyPlanBtn">Visualize pasted plan</button>
+            <button type="button" class="btn active" id="applyPlanBtn">Visualize first plan</button>
+            <button type="button" class="btn" id="compareBtn">Compare plans</button>
+            <button type="button" class="btn" id="compareSampleBtn">Compare movie samples</button>
             <button type="button" class="btn" id="loadSampleBtn">Fill with current sample</button>
           </div>
-          <div class="err" id="pasteErr"></div>
+          <div class="err" id="pasteErr" role="alert"></div>
         </div>
       </details>
 
+      <div id="comparison" hidden></div>
       <pg-plan id="viewer"><pre>Unique  (cost=44243.03..182241.36 rows=1 width=17) (actual time=369.558..390.387 rows=1.00 loops=1)
   Buffers: shared hit=76 read=94304
   -&gt;  Nested Loop  (cost=44243.03..182241.36 rows=1 width=17) (actual time=369.557..390.385 rows=1.00 loops=1)
@@ -1219,7 +1235,47 @@ Execution Time: 5701.668 ms`
     });
   }
 
+  const comparison = document.getElementById('comparison');
+  const afterInput = document.getElementById('afterInput');
+  let comparisonHandle;
+  function singlePlan() {
+    comparisonHandle?.destroy();
+    comparisonHandle = undefined;
+    comparison.hidden = true;
+    viewer.hidden = false;
+  }
+
+  function compare() {
+    errEl.textContent = '';
+    try {
+      if (!pgprism.comparePlans) throw new Error('Build the demo with npm run build to enable comparison.');
+      const before = inputEl.value.trim();
+      const after = afterInput.value.trim();
+      if (!before || !after) throw new Error('Paste both a before and an after plan.');
+      const runs = text => ({ runs: text.split(/^\s*---\s*$/m) });
+      if (comparisonHandle) comparisonHandle.update(runs(after), { compareWith: runs(before) });
+      else comparisonHandle = pgprism.renderPlan(comparison, runs(after), { compareWith: runs(before) });
+      activeId = null;
+      markActiveSample(null);
+      writeHashState(false);
+      viewer.hidden = true;
+      comparison.hidden = false;
+      copyLinkBtn.hidden = true;
+      sampleNote.textContent = 'Comparing two plans locally. Neither plan is included in the URL.';
+    } catch (e) {
+      errEl.textContent = e instanceof Error ? e.message : String(e);
+    }
+  }
+  document.getElementById('compareBtn').addEventListener('click', compare);
+  document.getElementById('compareSampleBtn').addEventListener('click', () => {
+    inputEl.value = SAMPLES[0].plan;
+    afterInput.value = SAMPLES[1].plan;
+    compare();
+  });
+
   function loadSample(sample, opts) {
+    singlePlan();
+    copyLinkBtn.hidden = false;
     const o = opts || {};
     restoringHash = true;
     activeId = sample.id;
@@ -1269,6 +1325,8 @@ Execution Time: 5701.668 ms`
       const txt = inputEl.value.trim();
       if (!txt) throw new Error('Paste an EXPLAIN plan first, as text or JSON.');
       pgprism.parsePlan(txt);
+      singlePlan();
+      copyLinkBtn.hidden = true;
       activeId = null;
       viewer.removeAttribute('node');
       viewer.setAttribute('plan', txt);

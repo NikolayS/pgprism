@@ -383,6 +383,7 @@ function parseJsonNode(o: JsonObj, depth: number, counter: { n: number }): PlanN
 
   node.neverExecuted = node.actualLoops === 0;
   node.buffers = parseBuffersFromObj(o);
+  node.buffersRecorded = o['Shared Hit Blocks'] !== undefined || sumBufferBlocks(node.buffers) > 0;
   node.ioTimings = parseIoFromObj(o);
   node.wal = parseWalFromObj(o);
   node.fullSortGroups = parseSortGroups(o['Full-sort Groups']);
@@ -805,7 +806,10 @@ function parseNodeDetailLine(trimmed: string, node: PlanNode): void {
     node.singleCopy = true;
     return;
   }
-  if (parseBuffersLine(trimmed, node.buffers)) return;
+  if (parseBuffersLine(trimmed, node.buffers)) {
+    node.buffersRecorded = true;
+    return;
+  }
   const io = parseIoLine(trimmed);
   if (io) {
     node.ioTimings = io;
@@ -1337,7 +1341,7 @@ function parseTextPlan(raw: string): Omit<ParsedExplain, ComputedMetricFields> {
     } else if (trimmed.startsWith('Query Parameters:')) {
       queryParameters = trimmed.slice('Query Parameters:'.length).trim();
     } else if (trimmed.startsWith('Trigger')) {
-      const m = /^Trigger(?:\s+(.+?))?(?:\s+for constraint\s+(\S+))?(?:\s+on\s+(\S+))?:\s*(?:time=(\d+(?:\.\d+)?)\s+)?calls=(\d+)$/.exec(trimmed);
+      const m = /^Trigger(?:\s+(?!for constraint )(.+?))?(?:\s+for constraint\s+(\S+))?(?:\s+on\s+(\S+))?:\s*(?:time=(\d+(?:\.\d+)?)\s+)?calls=(\d+)$/.exec(trimmed);
       if (m) {
         triggers.push({
           name: m[1] ?? m[2] ?? 'Trigger',
@@ -1387,7 +1391,7 @@ function detectPlanFlags(
     if (n.actualLoops !== undefined || n.neverExecuted) isAnalyze = true;
     if (n.totalCost !== undefined || n.startupCost !== undefined) hasCosts = true;
     if (n.actualTotalTime !== undefined || n.actualStartupTime !== undefined) hasTiming = true;
-    if (sumBufferBlocks(n.buffers) > 0) hasBuffers = true;
+    if (n.buffersRecorded) hasBuffers = true;
     for (const c of n.plans) walk(c);
   };
   walk(root);
@@ -1514,6 +1518,8 @@ function computeMetrics(base: Omit<ParsedExplain, ComputedMetricFields>): Parsed
       node.rowEstimateNote = 'Bitmap row counts unavailable';
     } else if (node.planRows === undefined || node.actualRows === undefined) {
       node.rowEstimateNote = 'Row counts unavailable';
+    } else if (loops > 1 && node.actualRows === 0 && node.planRows > 0) {
+      node.rowEstimateNote = 'Per-loop average may round to zero';
     } else if (partial && node.rowEstimateDirection === 'over') {
       node.rowEstimateNote = 'Input may have stopped early';
     }

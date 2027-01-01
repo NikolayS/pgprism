@@ -1,0 +1,80 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { comparePlans, formatComparisonForLLM, jsonToText } from '../src';
+
+function plan(time: number, hits = 10, rows = 1) {
+  return { Plan: { 'Node Type': 'Seq Scan', 'Relation Name': 'orders',
+    'Startup Cost': 0, 'Total Cost': 50, 'Plan Rows': 1, 'Plan Width': 4,
+    'Actual Loops': 1, 'Actual Rows': rows, 'Shared Hit Blocks': hits,
+    'Shared Read Blocks': 1, 'Shared Dirtied Blocks': 2, 'Temp Written Blocks': 0 },
+    'Execution Time': time };
+}
+const runs = (...times: number[]) => ({ runs: times.map(t => plan(t, t)) });
+
+test('single-run JSON vs text shows observed values and compares visits independently of dirties', () => {
+  const a = plan(12, 999);
+  const b = plan(2, 99, 2);
+  const c = comparePlans(JSON.stringify([a]), jsonToText(b));
+  assert.equal(c.timing, 'observed');
+  assert.equal(c.warnings.length, 1);
+  assert.equal(c.metrics[1]?.changePercent, -90);
+  assert.deepEqual(c.changes, []);
+  assert.match(formatComparisonForLLM(c), /Row counts differ/);
+  assert.doesNotMatch(formatComparisonForLLM(c), /faster/i);
+});
+
+test('uses medians, not best runs, with inclusive overlap boundaries and a three-run minimum', () => {
+  const b = runs(6, 1, 4, 2);
+  const c = comparePlans(runs(30, 10, 20), b);
+  assert.equal(c.timing, 'lower');
+  assert.deepEqual(c.after.time, { min: 1, median: 3, max: 6 });
+  assert.equal(c.before.representative.parsed.executionTimeMs, 20);
+  assert.equal(c.after.representative.parsed.executionTimeMs, 4);
+  assert.equal(b.runs[0]?.['Execution Time'], 6);
+  assert.equal(comparePlans(b, runs(10, 11, 12)).timing, 'higher');
+  assert.equal(comparePlans(b, runs(10, 6, 9)).timing, 'overlap');
+  assert.equal(comparePlans(b, runs(10, 11)).timing, 'observed');
+  assert.match(formatComparisonForLLM(c), /1.00 ms – 6.00 ms/);
+});
+
+test('missing times, plans without actuals, explicit zero and unreported buffers', () => {
+  const estimated = 'Seq Scan on orders  (cost=0.00..50.00 rows=1 width=4)';
+  const a = plan(0, 0);
+  a.Plan['Shared Read Blocks'] = a.Plan['Shared Dirtied Blocks'] = 0;
+  const c = comparePlans(estimated, a);
+  assert.equal(c.timing, 'unavailable');
+  assert.equal(c.comparable, false);
+  assert.deepEqual(comparePlans(plan(1, 0), estimated).resolved, []);
+  assert.equal(c.metrics[1]?.before, undefined);
+  assert.equal(c.metrics[1]?.after, 0);
+  assert.equal(comparePlans(a, plan(10)).metrics[0]?.changePercent, undefined);
+  assert.doesNotMatch(formatComparisonForLLM(c), /Infinity|NaN/);
+  assert.equal(comparePlans({ runs: [a, estimated] }, runs(1, 2, 3)).timing, 'unavailable');
+  assert.throws(() => comparePlans({ runs: [] }, a), /at least one/);
+  assert.throws(() => comparePlans([a, a], a), /one plan per run/);
+  assert.throws(() => comparePlans(a, 'bad input'));
+});
+
+test('match duplicate nodes by tree position and link resolved and new findings to the right nodes', () => {
+  const a = plan(30);
+  const scan = plan(30).Plan;
+  const heavy = { ...scan, 'Rows Removed by Filter': 50000, Filter: '(id > 1)' };
+  const b = { ...a, Plan: { ...a.Plan, Plans: [heavy, scan] } };
+  const d = { ...a, Plan: { ...a.Plan, Plans: [scan, heavy, scan] } };
+  const c = comparePlans(b, d);
+  assert.deepEqual(c.changes.map(x => [x.before?.id, x.after?.id]), [['n1','n1'], ['n2','n2'], [undefined,'n3']]);
+  assert.deepEqual(c.resolved.map(x => x.nodeId), ['n1']);
+  assert.deepEqual(c.introduced.map(x => x.nodeId), ['n2']);
+  assert.match(formatComparisonForLLM(c), /Resolved: .*discarded/);
+  assert.match(formatComparisonForLLM(c), /New: .*discarded/);
+  assert.equal(comparePlans(b, b).resolved.length, 0);
+});
+
+test('reordered scans stay paired with their own relation', () => {
+  const left = { ...plan(12).Plan, 'Relation Name': 'left' };
+  const right = { ...plan(12).Plan, 'Relation Name': 'right' };
+  const join = (...Plans: object[]) => ({ Plan: { 'Node Type': 'Hash Join', Plans } });
+  const c = comparePlans(join(left, right), join(right, { ...left, 'Node Type': 'Index Scan' }));
+  assert.deepEqual(c.changes.map(x => x.reason), ['access', 'moved']);
+  for (const x of c.changes) assert.equal(x.before?.relationName, x.after?.relationName);
+});

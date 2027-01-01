@@ -1,0 +1,227 @@
+import { analyzePlan } from './diagnostics';
+import type { Diagnostic, PlanAnalysis, PlanNode } from './types';
+import { formatBlocks, formatCount, formatMs } from './units';
+
+export type ComparisonSide = 'before' | 'after';
+export interface ComparisonSample {
+  count: number;
+  /** The actual run nearest the median execution time, or the first run if any timing is missing. */
+  representative: PlanAnalysis;
+  time?: { min: number; median: number; max: number };
+  differentRows: boolean;
+}
+export interface ComparisonMetric {
+  label: string;
+  unit: 'ms' | 'blocks' | 'rows' | 'cost';
+  before?: number;
+  after?: number;
+  changePercent?: number;
+}
+export interface NodeChange {
+  reason: 'added' | 'removed' | 'moved' | 'conditions' | 'access';
+  before?: PlanNode;
+  after?: PlanNode;
+}
+export interface PlanComparison {
+  before: ComparisonSample;
+  after: ComparisonSample;
+  metrics: ComparisonMetric[];
+  timing: 'unavailable' | 'observed' | 'overlap' | 'lower' | 'higher';
+  summary: string;
+  warnings: string[];
+  changes: NodeChange[];
+  comparable: boolean;
+  resolved: Diagnostic[];
+  introduced: Diagnostic[];
+}
+
+function sample(input: unknown): ComparisonSample {
+  // FORMAT JSON is itself an array. Require an explicit wrapper for repeated runs.
+  const runs = input && typeof input === 'object' && 'runs' in input ? input.runs : [input];
+  if (!Array.isArray(runs) || !runs.length) throw new Error('Provide at least one plan per side.');
+  const plans = runs.map(run => {
+    const a = analyzePlan(run);
+    if (Array.isArray(a.parsed.rawJson) && a.parsed.rawJson.length !== 1) {
+      throw new Error('Expected one plan per run. Wrap repeated measurements in { runs: [...] }.');
+    }
+    return a;
+  });
+  const count = plans.length;
+  const differentRows = plans.some(a => a.parsed.plan.actualRows !== plans[0]!.parsed.plan.actualRows);
+  const ms = (a: PlanAnalysis) => a.parsed.executionTimeMs!;
+  if (!plans.every(a => a.parsed.isAnalyze && Number.isFinite(ms(a)))) {
+    return { count, representative: plans[0]!, differentRows };
+  }
+  plans.sort((a, b) => ms(a) - ms(b));
+  const i = Math.floor(count / 2);
+  const median = (ms(plans[i]!) + ms(plans[Math.floor((count - 1) / 2)]!)) / 2;
+  return { count, representative: plans[i]!, differentRows,
+    time: { min: ms(plans[0]!), median, max: ms(plans[count - 1]!) } };
+}
+
+function metrics(before: ComparisonSample, after: ComparisonSample): ComparisonMetric[] {
+  const rows: ComparisonMetric[] = [];
+  function add(label: string, unit: ComparisonMetric['unit'], a?: number, b?: number) {
+    if (a === undefined && b === undefined) return;
+    rows.push({ label, unit, before: a, after: b,
+      changePercent: a && b !== undefined ? (b - a) / a * 100 : undefined });
+  }
+  const a = before.representative.parsed.plan;
+  const b = after.representative.parsed.plan;
+  const visits = (n: PlanNode) => n.buffersRecorded ? n.buffers.shared.hit + n.buffers.shared.read : undefined;
+  add(before.count + after.count > 2 ? 'Median execution' : 'Execution', 'ms', before.time?.median, after.time?.median);
+  add('Shared visits', 'blocks', visits(a), visits(b));
+  add('Shared reads', 'blocks', a.buffersRecorded ? a.buffers.shared.read : undefined, b.buffersRecorded ? b.buffers.shared.read : undefined);
+  for (const key of ['read', 'written'] as const) {
+    add(`Temp ${key}`, 'blocks', a.buffersRecorded ? a.buffers.temp[key] : undefined, b.buffersRecorded ? b.buffers.temp[key] : undefined);
+  }
+  add('Rows returned', 'rows', a.actualRows, b.actualRows);
+  add('Estimated cost', 'cost', a.totalCost, b.totalCost);
+  return rows;
+}
+
+// Pair identical positions first. If the shape changed, only pair unique
+// candidates. A join reorder should never turn a scan of t into a scan of u.
+function positions(root: PlanNode) {
+  const result = new Map<string, PlanNode>();
+  function visit(n: PlanNode, path: string) {
+    result.set(path, n);
+    n.plans.forEach((c, i) => visit(c, `${path}.${i}`));
+  }
+  visit(root, '0');
+  return result;
+}
+
+function identity(n: PlanNode): string {
+  if (n.relationName && n.nodeType.endsWith('Scan')) {
+    return JSON.stringify([n.schema, n.relationName, n.alias ?? n.relationName, n.subplanName]);
+  }
+  return JSON.stringify([n.displayTitle, n.subplanName]);
+}
+
+function conditions(n: PlanNode): string {
+  return JSON.stringify([n.filter, n.joinFilter, n.indexCond, n.hashCond, n.mergeCond,
+    n.recheckCond, n.oneTimeFilter, n.sortKey, n.groupKey]);
+}
+
+function uniquePositions(nodes: Map<string, PlanNode>) {
+  const map = new Map<string, string | null>();
+  for (const [path, n] of nodes) {
+    const key = identity(n);
+    map.set(key, map.has(key) ? null : path);
+  }
+  return map;
+}
+
+function diff(a: PlanAnalysis, b: PlanAnalysis, comparable: boolean) {
+  const changes: NodeChange[] = [];
+  const matched = new Map<string, string>();
+  const left = positions(a.parsed.plan);
+  const right = positions(b.parsed.plan);
+  const leftUnique = uniquePositions(left);
+  const rightUnique = uniquePositions(right);
+  for (const [path, before] of left) {
+    const key = identity(before);
+    let target = path;
+    const atPath = right.get(path);
+    if (!atPath || identity(atPath) !== key) {
+      const unique = leftUnique.get(key) && rightUnique.get(key);
+      if (!unique) {
+        changes.push({ before, reason: 'removed' });
+        continue;
+      }
+      target = unique;
+    }
+    const after = right.get(target)!;
+    right.delete(target);
+    matched.set(before.id, after.id);
+    if (before.displayTitle !== after.displayTitle) changes.push({ before, after, reason: 'access' });
+    else if (conditions(before) !== conditions(after)) changes.push({ before, after, reason: 'conditions' });
+    else if (path !== target) changes.push({ before, after, reason: 'moved' });
+  }
+  for (const after of right.values()) changes.push({ after, reason: 'added' });
+  // Missing instrumentation must never look like a fixed issue.
+  if (!comparable) {
+    return { changes, resolved: [], introduced: [] };
+  }
+  const introduced = [...b.diagnostics];
+  const resolved = a.diagnostics.filter(d => {
+    const i = introduced.findIndex(e => e.nodeId === matched.get(d.nodeId) && e.code === d.code &&
+      (d.code !== 'slow-trigger' || d.metric === e.metric));
+    if (i < 0) return true;
+    introduced.splice(i, 1);
+    return false;
+  });
+  return { changes, resolved, introduced };
+}
+
+export function comparePlans(beforeInput: unknown, afterInput: unknown): PlanComparison {
+  const before = sample(beforeInput);
+  const after = sample(afterInput);
+  const first = before.representative;
+  const second = after.representative;
+  const warnings: string[] = [];
+  if (before.differentRows || after.differentRows ||
+      first.parsed.plan.actualRows !== undefined && second.parsed.plan.actualRows !== undefined &&
+      first.parsed.plan.actualRows !== second.parsed.plan.actualRows) {
+    warnings.push('Row counts differ. Check that the queries return the intended results.');
+  }
+  const comparable = first.parsed.isAnalyze === second.parsed.isAnalyze &&
+    first.parsed.hasTiming === second.parsed.hasTiming && first.parsed.hasBuffers === second.parsed.hasBuffers;
+  if (!comparable) warnings.push('Measurement coverage differs. Diagnostic changes are unavailable.');
+  const a = before.time;
+  const b = after.time;
+  let timing: PlanComparison['timing'];
+  let summary: string;
+  if (!a || !b) {
+    timing = 'unavailable';
+    summary = 'Execution time unavailable for one or more runs.';
+  } else if (before.count < 3 || after.count < 3) {
+    timing = 'observed';
+    summary = 'Observed timings only. Compare at least three runs per side to check for overlap.';
+  } else if (a.max >= b.min && b.max >= a.min) {
+    timing = 'overlap';
+    summary = 'Timing ranges overlap. No clear difference.';
+  } else {
+    timing = b.max < a.min ? 'lower' : 'higher';
+    summary = `Every after measurement was ${timing} than every before measurement.`;
+  }
+  return { before, after, timing, summary, warnings, metrics: metrics(before, after), comparable, ...diff(first, second, comparable) };
+}
+
+export function formatMetric(row: ComparisonMetric, side: ComparisonSide): string {
+  const n = row[side];
+  if (n === undefined) return '—';
+  return row.unit === 'ms' ? formatMs(n) : row.unit === 'blocks' ? formatBlocks(n) : formatCount(n);
+}
+
+export function formatChange(row: ComparisonMetric): string {
+  const pct = row.changePercent;
+  if (row.before === undefined || row.after === undefined) return '—';
+  if (row.before === row.after) return '0%';
+  if (pct === undefined) return 'From zero';
+  if (pct < -99.95 && row.after > 0) return '↓ >99.9%';
+  return (pct > 0 ? '+' : '−') + (Math.abs(pct) < 0.1 ? '<0.1' : +Math.abs(pct).toFixed(1)) + '%';
+}
+
+export function formatRange(s: ComparisonSample): string {
+  return `${s.count} run${s.count === 1 ? '' : 's'}` +
+    (s.time && s.count > 1 ? ` · ${formatMs(s.time.min)} – ${formatMs(s.time.max)}` : '');
+}
+
+export function formatComparisonForLLM(c: PlanComparison): string {
+  const out = ['# PostgreSQL plan comparison', c.summary, ...c.warnings,
+    `Before: ${formatRange(c.before)}. After: ${formatRange(c.after)}.`,
+    'Plan details and counters use one representative run per side.', '',
+    '| Metric | Before | After | Change |', '|---|---:|---:|---:|'];
+  for (const m of c.metrics) {
+    out.push(`| ${m.label} | ${formatMetric(m, 'before')} | ${formatMetric(m, 'after')} | ${formatChange(m)} |`);
+  }
+  const label = (n?: PlanNode) => n ? `${n.id} ${n.displayTitle}` : '—';
+  out.push('', '## Plan changes');
+  for (const x of c.changes) out.push(`- ${x.reason}: ${label(x.before)} → ${label(x.after)}`);
+  if (!c.changes.length) out.push('No structural changes detected.');
+  for (const d of c.resolved) out.push(`- Resolved: ${d.title} (${d.nodeTitle})`);
+  for (const d of c.introduced) out.push(`- New: ${d.title} (${d.nodeTitle})`);
+  return out.join('\n');
+}

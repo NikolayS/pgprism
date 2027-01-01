@@ -1,6 +1,7 @@
-import { diagnosePlan } from '../diagnostics';
+import { comparePlans, type ComparisonSide } from '../compare';
+import { analyzePlan } from '../diagnostics';
+import { renderComparisonPanel } from './view-comparison';
 import { formatForLLM } from '../format-llm';
-import { parsePlan } from '../parser';
 import { PGPRISM_CSS } from '../styles';
 import type {
   MetricMode,
@@ -691,8 +692,10 @@ export function renderPlan(
     mountStyles(mountPoint instanceof ShadowRoot ? mountPoint : document, options.styleNonce);
   }
 
-  let parsed = parsePlan(planInput);
-  let diagnostics = diagnosePlan(parsed);
+  let comparison = options.compareWith === undefined ? undefined : comparePlans(options.compareWith, planInput);
+  let side: ComparisonSide = 'after';
+  let panel: ReturnType<typeof renderComparisonPanel> | undefined;
+  let { parsed, diagnostics } = comparison?.after.representative ?? analyzePlan(planInput);
   let currentOpts: RenderOptions = { ...options };
 
   let theme: 'dark' | 'light' = resolveInitialTheme(container, options.theme);
@@ -754,8 +757,11 @@ export function renderPlan(
     schemeMedia.addEventListener?.('change', syncAutoTheme);
   }
 
+  const getState = (): PlanState => ({
+    view, metric, selectedNodeId: selectedId, ...(comparison ? { comparisonSide: side } : {}),
+  });
   const emitState = () => {
-    const state: PlanState = { view, metric, selectedNodeId: selectedId };
+    const state = getState();
     currentOpts.onStateChange?.(state);
     if (typeof CustomEvent !== 'undefined' && typeof container.dispatchEvent === 'function') {
       container.dispatchEvent(
@@ -882,6 +888,21 @@ export function renderPlan(
     }
   };
 
+  const switchPlan = (next: ComparisonSide, id?: string) => {
+    if (!comparison) return;
+    side = next;
+    ({ parsed, diagnostics } = comparison[side].representative);
+    metric = resolveMetric(parsed, currentOpts.metric);
+    collapsed.clear();
+    search = '';
+    hotOnly = hideUnused = false;
+    if (id) jumpToNode(id);
+    else selectNode(null);
+    const focus = id ? rootEl.querySelector<HTMLElement>(`[data-node-id="${id}"]`) : null;
+    if (focus) focus.tabIndex = -1;
+    (focus ?? panel?.root.querySelector<HTMLElement>('[aria-pressed="true"]'))?.focus({ preventScroll: true });
+  };
+
   const paint = () => {
     setDropdownCleanup(null);
     const prevMain = rootEl.querySelector('.pgp-main') as HTMLElement | null;
@@ -899,6 +920,13 @@ export function renderPlan(
 
     rootEl.setAttribute('data-theme', theme);
     clearNode(rootEl);
+
+    if (comparison) {
+      panel ??= renderComparisonPanel(comparison, switchPlan,
+        currentOpts.showCopyForLlm !== false, currentOpts.showDiagnostics !== false);
+      panel.activate(side);
+      rootEl.appendChild(panel.root);
+    }
 
     if (currentOpts.showHeader !== false) {
       rootEl.appendChild(
@@ -1195,8 +1223,12 @@ export function renderPlan(
       return parsed;
     },
     update(nextPlan: string | unknown, nextOptions?: RenderOptions) {
-      parsed = parsePlan(nextPlan);
-      diagnostics = diagnosePlan(parsed);
+      const { compareWith } = { ...currentOpts, ...nextOptions };
+      const next = compareWith === undefined ? undefined : comparePlans(compareWith, nextPlan);
+      ({ parsed, diagnostics } = next?.after.representative ?? analyzePlan(nextPlan));
+      comparison = next;
+      panel = undefined;
+      side = 'after';
       if (nextOptions) {
         currentOpts = { ...currentOpts, ...nextOptions };
         if (nextOptions.view) view = nextOptions.view;
@@ -1234,9 +1266,7 @@ export function renderPlan(
       theme = t;
       paint();
     },
-    getState() {
-      return { view, metric, selectedNodeId: selectedId };
-    },
+    getState,
     destroy() {
       setDropdownCleanup(null);
       detachScrollListener();

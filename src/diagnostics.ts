@@ -50,7 +50,7 @@ export function diagnosePlan(parsed: ParsedExplain): Diagnostic[] {
       const dir = node.rowEstimateDirection === 'under' ? 'underestimated' : 'overestimated';
       const isZero = !Number.isFinite(node.rowEstimateFactor);
       const metricLbl = isZero
-        ? `${formatCompactCount(node.totalPlanRows)} vs 0`
+        ? `${formatCompactCount(node.totalPlanRows)} vs ${formatCompactCount(node.totalActualRows)}`
         : formatFactor(node.rowEstimateFactor);
       add({
         severity: node.rowEstimateFactor >= 100 && (share >= 5 || node.totalActualRows >= 1000) ? 'high' : 'med',
@@ -160,7 +160,8 @@ export function diagnosePlan(parsed: ParsedExplain): Diagnostic[] {
       for (const c of node.plans) {
         const inner = node.nodeType === 'Nested Loop' && c === inputs[1] && outerRows >= 1000;
         const sub = c.parentRelationship === 'SubPlan' && c.subplanName &&
-          expressions.includes(c.subplanName) && !expressions.includes(`hashed ${c.subplanName}`);
+          Array.from(expressions.matchAll(/\b(hashed\s+)?(SubPlan\s+\w+)\b/g))
+            .some(m => !m[1] && m[2] === c.subplanName);
         if (!inner && !sub) continue;
         add({
           severity: 'med',
