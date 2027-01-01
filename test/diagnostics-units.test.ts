@@ -18,10 +18,13 @@ test('IEC binary units and 8 KiB block formatting', () => {
 
 test('Diagnostics engine flags spills, lossy bitmaps, disabled nodes, misestimates, and filter discards', () => {
   const spills = diagnosePlan(parsePlan(DISK_SPILLS_PLAN));
-  assert.ok(spills.some((d) => d.code === 'row-misestimate' && d.severity === 'high'));
+  // Merge Join can stop consuming the large spilled sort early.
+  assert.deepEqual(spills.filter(d => d.code === 'row-misestimate').map(d => d.nodeTitle).sort(),
+    ['Merge Left Join', 'Seq Scan on t1']);
   assert.ok(spills.some((d) => d.code === 'disk-spill' && d.severity === 'high'));
   const seqScans = diagnosePlan(parsePlan(MOVIES_SEQ_SCANS_PLAN));
   assert.ok(seqScans.some((d) => d.code === 'filter-discard' && d.severity === 'high'));
+  assert.ok(seqScans.some((d) => d.code === 'join-filter-discard' && d.severity === 'high'));
 
   // Synthetic test with disk spill, lossy bitmap, disabled node, worker shortfall, heap fetches, JIT
   const tricky = [
@@ -99,7 +102,7 @@ test('Diagnostics engine flags spills, lossy bitmaps, disabled nodes, misestimat
   assert.ok(codes.has('shared-reads'));
   assert.ok(codes.has('heap-fetches'));
   assert.ok(codes.has('jit-overhead'));
-  assert.ok(codes.has('row-misestimate'));
+  assert.ok(d2.some(d => d.code === 'row-misestimate' && d.severity === 'high'));
 
   const noBufPlan = [
     {

@@ -145,10 +145,10 @@ export function renderInspector(
   if (timingSec) wrap.appendChild(timingSec);
 
   // Rows & Misestimation
-  const estDir =
+  const estDir = node.rowEstimateNote || (
     node.rowEstimateDirection === 'exact'
       ? 'Exact'
-      : `${node.rowEstimateDirection === 'under' ? 'Underestimated' : 'Overestimated'} ${formatFactor(node.rowEstimateFactor)}`;
+      : `${node.rowEstimateDirection === 'under' ? 'Underestimated' : 'Overestimated'} ${formatFactor(node.rowEstimateFactor)}`);
   const rowsSec = kvSection('Rows and filtering', [
     ['Actual rows / loop', node.actualRows !== undefined ? formatCount(node.actualRows) : undefined],
     ['Total actual rows', parsed.isAnalyze ? formatCount(node.totalActualRows) : undefined],

@@ -27,7 +27,7 @@ export function getNodeFlags(node: PlanNode): NodeFlag[] {
   if ((node.lossyHeapBlocks ?? 0) > 0) {
     flags.push({ label: 'Lossy', tone: 'warn' });
   }
-  if (!node.neverExecuted && node.rowEstimateFactor >= 10 && (node.totalActualRows >= 100 || node.totalPlanRows >= 100)) {
+  if (!node.neverExecuted && !node.rowEstimateNote && node.rowEstimateFactor >= 10 && (node.totalActualRows >= 100 || node.totalPlanRows >= 100)) {
     const arrow = node.rowEstimateDirection === 'under' ? '↑' : '↓';
     flags.push({
       label: `${arrow}${formatFactor(node.rowEstimateFactor)}`,

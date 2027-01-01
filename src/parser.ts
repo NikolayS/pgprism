@@ -1173,7 +1173,7 @@ function parseTextPlan(raw: string): Omit<ParsedExplain, ComputedMetricFields> {
           : 'SubPlan';
         parentFrame.pendingSubplan = undefined;
       } else {
-        child.parentRelationship = parentFrame.node.plans.length === 0 ? 'Outer' : 'Inner';
+        child.parentRelationship = parentFrame.node.plans.some(p => p.parentRelationship === 'Outer') ? 'Inner' : 'Outer';
       }
 
       parentFrame.node.plans.push(child);
@@ -1417,23 +1417,53 @@ type ComputedMetricFields =
   | 'byNodeType'
   | 'subplanTargets';
 
+// A materialized CTE is listed under its owner, but executes inside the scan
+// requesting its rows. Charge it once, keeping the displayed tree intact.
+// For several scans, the busiest is a heuristic: EXPLAIN lacks a first-reader id.
+function executionChildren(root: PlanNode): Map<PlanNode, PlanNode[]> {
+  const charged = new Map<PlanNode, PlanNode[]>();
+  const scopes = new Map<string, PlanNode>();
+  const consumers = new Map<PlanNode, PlanNode>();
+  const owners = new Map<PlanNode, PlanNode>();
+  const work = (n: PlanNode) => (n.actualTotalTime ?? 0) * (n.actualLoops ?? 0);
+  function visit(n: PlanNode) {
+    const saved = new Map<string, PlanNode | undefined>();
+    for (const c of n.plans) {
+      if (c.parentRelationship !== 'InitPlan' || !c.subplanName?.startsWith('CTE ')) continue;
+      const name = unquote(c.subplanName.slice(4));
+      saved.set(name, scopes.get(name));
+      scopes.set(name, c);
+      owners.set(c, n);
+    }
+    const producer = n.cteName && scopes.get(n.cteName);
+    if (producer && n.nodeType === 'CTE Scan' && (n.actualLoops ?? 0) > 0) {
+      const prior = consumers.get(producer);
+      if (!prior || work(n) > work(prior) ||
+          (work(n) === work(prior) && sumBufferBlocks(n.buffers) > sumBufferBlocks(prior.buffers))) {
+        consumers.set(producer, n);
+      }
+    }
+    for (const c of n.plans) visit(c);
+    for (const [name, prev] of saved) {
+      if (prev) scopes.set(name, prev);
+      else scopes.delete(name);
+    }
+  }
+  visit(root);
+  for (const [producer, scan] of consumers) {
+    const owner = owners.get(producer)!;
+    if (owner === scan) continue;
+    charged.set(owner, (charged.get(owner) ?? owner.plans).filter(c => c !== producer));
+    charged.set(scan, [...(charged.get(scan) ?? scan.plans), producer]);
+  }
+  return charged;
+}
+
 function computeMetrics(base: Omit<ParsedExplain, ComputedMetricFields>): ParsedExplain {
   const { plan } = base;
 
-  const executedCtes = new Set<string>();
-  const collectCteScans = (n: PlanNode) => {
-    if (n.nodeType === 'CTE Scan' && n.cteName && !n.neverExecuted && (n.actualLoops ?? 0) > 0) {
-      executedCtes.add(n.cteName);
-    }
-    for (const c of n.plans) collectCteScans(c);
-  };
-  collectCteScans(plan);
-
   const isParallelGather = (n: PlanNode) => n.nodeType === 'Gather' || n.nodeType === 'Gather Merge';
-  const isLazyCteInitPlan = (c: PlanNode) =>
-    c.parentRelationship === 'InitPlan' &&
-    Boolean(c.subplanName?.startsWith('CTE ')) &&
-    executedCtes.has(c.subplanName!.slice(4));
+  const charged = executionChildren(plan);
 
   // `procs`: number of processes in the parallel section (1 outside one). Under Gather /
   // Gather Merge, PostgreSQL counts loops over all processes, and these processes run at the
@@ -1441,8 +1471,11 @@ function computeMetrics(base: Omit<ParsedExplain, ComputedMetricFields>): Parsed
   // number of processes that ran the node (at most `loops`: e.g. a Parallel Append member run
   // by one worker). A parent cannot finish before its slowest child, so in a parallel section
   // its time is at least that child's time.
-  const walkBottomUp = (node: PlanNode, procs = 1): number => {
+  const walkBottomUp = (node: PlanNode, procs = 1, partial = false): number => {
     const gather = isParallelGather(node);
+    // A full sort or hash consumes its input even if LIMIT stops reading its output.
+    const blocks = node.nodeType === 'Sort' || node.nodeType === 'Hash' ||
+      (node.nodeType === 'Aggregate' && ['Plain', 'Hashed'].includes(node.strategy ?? ''));
     let childCount = 1;
     for (const c of node.plans) {
       const startsParallel =
@@ -1450,7 +1483,11 @@ function computeMetrics(base: Omit<ParsedExplain, ComputedMetricFields>): Parsed
       const childProcs = startsParallel
         ? Math.max((c.actualLoops ?? 1) / Math.max(node.actualLoops ?? 1, 1), 1)
         : procs;
-      childCount += walkBottomUp(c, childProcs);
+      const innerProbe = c.parentRelationship === 'Inner' && node.nodeType === 'Nested Loop' &&
+        (node.innerUnique || node.joinType === 'Semi' || node.joinType === 'Anti');
+      const mayStop = (partial && !blocks) || node.nodeType === 'Limit' ||
+        node.nodeType === 'Merge Join' || innerProbe || c.parentRelationship === 'SubPlan';
+      childCount += walkBottomUp(c, childProcs, c.parentRelationship !== 'InitPlan' && mayStop);
     }
 
     const loops = node.actualLoops ?? 0;
@@ -1473,13 +1510,21 @@ function computeMetrics(base: Omit<ParsedExplain, ComputedMetricFields>): Parsed
       }
     }
 
+    if (node.nodeType === 'BitmapAnd' || node.nodeType === 'BitmapOr') {
+      node.rowEstimateNote = 'Bitmap row counts unavailable';
+    } else if (node.planRows === undefined || node.actualRows === undefined) {
+      node.rowEstimateNote = 'Row counts unavailable';
+    } else if (partial && node.rowEstimateDirection === 'over') {
+      node.rowEstimateNote = 'Input may have stopped early';
+    }
+
     // Inclusive & exclusive execution time
+    const children = charged.get(node) ?? node.plans;
     const divisor = Math.max(Math.min(procs, loops), 1);
     if (node.actualTotalTime !== undefined && loops > 0) {
       node.inclusiveTimeMs = (node.actualTotalTime * loops) / divisor;
       let childTimeSum = 0;
-      for (const c of node.plans) {
-        if (isLazyCteInitPlan(c)) continue;
+      for (const c of children) {
         childTimeSum += c.inclusiveTimeMs;
         if (procs > 1) node.inclusiveTimeMs = Math.max(node.inclusiveTimeMs, c.inclusiveTimeMs);
       }
@@ -1501,7 +1546,7 @@ function computeMetrics(base: Omit<ParsedExplain, ComputedMetricFields>): Parsed
     node.totalBufferBlocks = sumBufferBlocks(node.buffers);
     const exB = emptyBufferStats();
     const sumChild = (fn: (b: BufferStats) => number) =>
-      node.plans.reduce((acc, c) => (isLazyCteInitPlan(c) ? acc : acc + fn(c.buffers)), 0);
+      children.reduce((acc, c) => acc + fn(c.buffers), 0);
     exB.shared.hit = Math.max(0, node.buffers.shared.hit - sumChild((b) => b.shared.hit));
     exB.shared.read = Math.max(0, node.buffers.shared.read - sumChild((b) => b.shared.read));
     exB.shared.dirtied = Math.max(0, node.buffers.shared.dirtied - sumChild((b) => b.shared.dirtied));
@@ -1521,8 +1566,8 @@ function computeMetrics(base: Omit<ParsedExplain, ComputedMetricFields>): Parsed
 
     // I/O timing & estimated CPU* split
     const nodeIo = (node.ioTimings?.totalReadMs ?? 0) + (node.ioTimings?.totalWriteMs ?? 0);
-    const childIo = node.plans.reduce(
-      (acc, c) => (isLazyCteInitPlan(c) ? acc : acc + (c.ioTimings?.totalReadMs ?? 0) + (c.ioTimings?.totalWriteMs ?? 0)),
+    const childIo = children.reduce(
+      (acc, c) => acc + (c.ioTimings?.totalReadMs ?? 0) + (c.ioTimings?.totalWriteMs ?? 0),
       0
     );
     node.exclusiveIoMs = Math.max(0, nodeIo - childIo);

@@ -1,0 +1,96 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { analyzePlan, formatForLLM, jsonToText, parsePlan, type PlanNode } from '../src';
+import { getNodeFlags } from '../src/ui/metrics';
+// Unmodified fixture from https://github.com/Nebu0528/pgwhy/blob/3f976bc/tests/fixtures/cte.json
+// Copyright 2026 The pgwhy contributors. See test/fixtures/pgwhy/LICENSE-MIT.
+import cte from './fixtures/pgwhy/cte.json';
+
+function node(type: string, plan: number, rows: number, ...children: object[]) {
+  return { 'Node Type': type, 'Plan Rows': plan, 'Actual Rows': rows, 'Actual Loops': 1,
+    'Startup Cost': 0, 'Total Cost': 100, 'Plan Width': 4, Plans: children };
+}
+const findings = (Plan: object) => analyzePlan({ Plan }).diagnostics.filter(d => d.code !== 'no-buffers');
+
+test('LIMIT can truncate a scan, but cannot explain an underestimate or a bad estimate below a full sort', () => {
+  const input = { Plan: node('Limit', 10, 10, node('Index Only Scan', 100000, 10)) };
+  const a = analyzePlan(input);
+  const scan = a.parsed.plan.plans[0]!;
+  assert.equal(scan.rowEstimateFactor, 10000);
+  assert.deepEqual(getNodeFlags(scan), []);
+  assert.doesNotMatch(formatForLLM(input), /overestimated/);
+  assert.match(formatForLLM(input, { nodeId: scan.id }), /stopped early/);
+  const sort = node('Sort', 500, 10, node('Seq Scan', 500, 10000));
+  assert.deepEqual(findings(node('Limit', 10, 10, sort)).map(d => d.nodeTitle), ['Seq Scan']);
+  assert.equal(findings(node('Limit', 100, 100, node('Seq Scan', 1, 100))).length, 1);
+});
+
+test('bitmap combinations and repeated parent discrepancies are not separate row warnings', () => {
+  for (const type of ['BitmapAnd', 'BitmapOr']) assert.deepEqual(findings(node(type, 2066, 0)), []);
+  const scan = node('Seq Scan', 200, 20000);
+  assert.deepEqual(findings(node('Sort', 200, 20000, scan)).map(d => d.nodeTitle), ['Seq Scan']);
+  assert.equal(findings(node('Hash Join', 20000, 200, scan)).length, 2);
+});
+
+test('deep OFFSET compares direct input with output, ignoring InitPlans and rows below a top-N sort', () => {
+  const init = { ...node('Result', 100000, 100000), 'Parent Relationship': 'InitPlan', 'Subplan Name': 'InitPlan 1' };
+  const plan = node('Limit', 10, 10, init, node('Index Scan', 100000, 50010));
+  assert.deepEqual(findings(plan).map(d => d.code), ['deep-offset']);
+  const sort = node('Sort', 100000, 10, node('Seq Scan', 100000, 100000));
+  assert.deepEqual(findings(node('Limit', 10, 10, init, sort)), []);
+});
+
+test('CTE producer is charged once for time, each buffer counter and temp spill diagnostics', () => {
+  for (const input of [cte, jsonToText(cte)]) {
+    const { parsed, diagnostics } = analyzePlan(input);
+    const nodes: PlanNode[] = [];
+    function walk(n: PlanNode) { nodes.push(n); n.plans.forEach(walk); }
+    walk(parsed.plan);
+    const sum = (f: (n: PlanNode) => number) => nodes.reduce((a, n) => a + f(n), 0);
+    assert.ok(Math.abs(sum(n => n.exclusiveTimeMs) - 97.72) < 0.001);
+    assert.equal(sum(n => n.exclusiveBuffers.shared.hit), 8272);
+    assert.equal(sum(n => n.exclusiveBuffers.temp.written), 2309);
+    assert.equal(sum(n => n.exclusiveBuffers.temp.read), 1253);
+    assert.ok(!diagnostics.some(d => d.code === 'disk-spill' && d.nodeId === parsed.plan.id));
+  }
+});
+
+test('nested CTE consumer, not its ancestor, pays the producer time and buffers', () => {
+  const p = parsePlan(`Aggregate  (cost=1.00..2.00 rows=1 width=4) (actual time=9.000..10.000 rows=1 loops=1)
+  Buffers: shared hit=10
+  CTE r
+    ->  Seq Scan on t  (cost=0.00..1.00 rows=5 width=4) (actual time=0.010..6.000 rows=5 loops=1)
+          Buffers: shared hit=6
+  ->  CTE Scan on r  (cost=0.00..1.00 rows=5 width=4) (actual time=0.010..8.000 rows=5 loops=1)
+        Buffers: shared hit=8`);
+  for (const n of [p.plan, p.plan.plans[1]!]) {
+    assert.equal(n.exclusiveTimeMs, 2);
+    assert.equal(n.exclusiveBuffers.shared.hit, 2);
+  }
+});
+
+test('leading wildcards, joined pairs, slow triggers and impact ranking', () => {
+  const scan = { ...node('Seq Scan', 10, 10), Filter: "(name ~~* '%bike%'::text)", 'Rows Removed by Filter': 50001, 'Shared Hit Blocks': 1000 };
+  const Plan = { ...node('Nested Loop', 1, 1, scan), 'Rows Removed by Join Filter': 90000, 'Shared Hit Blocks': 1001 };
+  const { diagnostics } = analyzePlan({ Plan, 'Execution Time': 100, Triggers: [
+    { 'Trigger Name': 'audit', Time: 42, Calls: 15 }, { 'Trigger Name': 'fast', Time: 1, Calls: 10 }
+  ] });
+  assert.deepEqual(diagnostics.map(d => d.code), ['filter-discard', 'slow-trigger', 'join-filter-discard']);
+  assert.match(diagnostics[0]!.detail, /pg_trgm/);
+  assert.match(diagnostics[1]!.title, /audit/);
+  assert.match(diagnostics[1]!.detail, /15 calls/);
+  assert.doesNotMatch(findings({ ...scan, Filter: "(name ~~ 'bike%')" })[0]!.detail, /pg_trgm/);
+});
+
+test('estimated repeats distinguish a potentially correlated subplan from a hashed lookup', () => {
+  const input = `Seq Scan on t  (cost=0.00..9000.00 rows=2000 width=4)
+  Filter: (SubPlan 1)
+  SubPlan 1
+    ->  Seq Scan on x  (cost=0.00..2.00 rows=1 width=4)`;
+  assert.match(analyzePlan(input).diagnostics[0]!.title, /Estimated/);
+  assert.deepEqual(analyzePlan(input.replace('(SubPlan', '(hashed SubPlan')).diagnostics, []);
+  const nested = `Nested Loop  (cost=0.00..9000.00 rows=2000 width=4)
+  ->  Seq Scan on t  (cost=0.00..50.00 rows=2000 width=4)
+  ->  Seq Scan on x  (cost=0.00..2.00 rows=1 width=4)`;
+  assert.equal(analyzePlan(nested).diagnostics[0]!.code, 'estimated-repeats');
+});

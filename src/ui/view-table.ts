@@ -172,9 +172,9 @@ export function renderTableView(parsed: ParsedExplain, opts: TableViewOpts): HTM
         rowsStr = `${formatCompactCount(node.totalActualRows)} / ${formatCompactCount(node.totalPlanRows)}`;
         if (isRowMetric) {
           rowHeat = heatClass((node.totalActualRows / (parsed.maxNodeRows || 1)) * 100);
-        } else if (node.rowEstimateFactor >= 100 && (node.totalActualRows >= 100 || node.totalPlanRows >= 100)) {
+        } else if (!node.rowEstimateNote && node.rowEstimateFactor >= 100 && (node.totalActualRows >= 100 || node.totalPlanRows >= 100)) {
           rowHeat = 'pgp-heat-2';
-        } else if (node.rowEstimateFactor >= 10 && (node.totalActualRows >= 100 || node.totalPlanRows >= 100)) {
+        } else if (!node.rowEstimateNote && node.rowEstimateFactor >= 10 && (node.totalActualRows >= 100 || node.totalPlanRows >= 100)) {
           rowHeat = 'pgp-heat-1';
         }
       }

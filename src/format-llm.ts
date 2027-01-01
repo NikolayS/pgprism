@@ -80,10 +80,10 @@ export function formatNodeForLLM(
     out.push(`- Cost: ${(node.startupCost ?? 0).toFixed(2)}..${node.totalCost.toFixed(2)} (self ${node.exclusiveCost.toFixed(2)})`);
   }
   if (parsed.isAnalyze && !node.neverExecuted) {
-    const dir =
+    const dir = node.rowEstimateNote || (
       node.rowEstimateDirection === 'exact'
         ? 'exact'
-        : `${node.rowEstimateDirection === 'under' ? 'under' : 'over'}estimated ${formatFactor(node.rowEstimateFactor)}`;
+        : `${node.rowEstimateDirection === 'under' ? 'under' : 'over'}estimated ${formatFactor(node.rowEstimateFactor)}`);
     out.push(`- Rows: actual ${formatCount(node.totalActualRows)} vs est ${formatCount(node.totalPlanRows)} (${dir})`);
   } else if (node.neverExecuted) {
     out.push(`- Execution: never executed (est ${formatCount(node.totalPlanRows)} rows)`);

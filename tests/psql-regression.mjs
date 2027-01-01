@@ -158,6 +158,13 @@ try {
       : 'ANALYZE, BUFFERS, SETTINGS, VERBOSE, WAL';
 
   const cases = [
+    ...[0, 15000].map(offset => ({
+      name: `pagination_${offset}`,
+      preamble: 'SET LOCAL enable_seqscan = off;',
+      sql: `SELECT id FROM events ORDER BY id OFFSET ${offset} LIMIT 10`,
+      expectNodes: ['Limit'],
+      offset,
+    })),
     {
       name: 'hash_join_parallel_agg',
       preamble: "SET max_parallel_workers_per_gather = 2; SET min_parallel_table_scan_size = 0; SET min_parallel_index_scan_size = 0; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0;",
@@ -317,6 +324,12 @@ try {
     const aJson = analyzePlan(actJson);
     const aText = analyzePlan(actText);
     assert.ok(aJson.byNodeType.length > 0 && aText.byNodeType.length > 0);
+    if (tc.offset !== undefined) {
+      for (const a of [aJson, aText]) {
+        assert.equal(a.diagnostics.some(d => d.code === 'row-misestimate'), false);
+        assert.equal(a.diagnostics.some(d => d.code === 'deep-offset'), tc.offset > 0);
+      }
+    }
     if (tc.name === 'disk_sort_hash_spill') {
       assert.ok(aJson.diagnostics.some((d) => d.code === 'disk-spill'), `${tc.name}: expected disk-spill diagnostic`);
     }

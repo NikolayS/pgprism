@@ -146,7 +146,9 @@ export interface PlanNode {
   exclusiveCost: number;
   totalActualRows: number;
   totalPlanRows: number;
+  /** Raw ratio is retained even when the estimate cannot be assessed. */
   rowEstimateFactor: number;
+  rowEstimateNote?: string;
   rowEstimateDirection: 'exact' | 'over' | 'under';
 
   // Buffers (inclusive directly from PG, exclusive computed)
