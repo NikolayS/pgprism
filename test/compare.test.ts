@@ -65,8 +65,8 @@ test('match duplicate nodes by tree position and link resolved and new findings 
   assert.deepEqual(c.changes.map(x => [x.before?.id, x.after?.id]), [['n1','n1'], ['n2','n2'], [undefined,'n3']]);
   assert.deepEqual(c.resolved.map(x => x.nodeId), ['n1']);
   assert.deepEqual(c.introduced.map(x => x.nodeId), ['n2']);
-  assert.match(formatComparisonForLLM(c), /Resolved: .*discarded/);
-  assert.match(formatComparisonForLLM(c), /New: .*discarded/);
+  assert.match(formatComparisonForLLM(c), /Before only: .*discarded/);
+  assert.match(formatComparisonForLLM(c), /After only: .*discarded/);
   assert.equal(comparePlans(b, b).resolved.length, 0);
 });
 
@@ -77,4 +77,34 @@ test('reordered scans stay paired with their own relation', () => {
   const c = comparePlans(join(left, right), join(right, { ...left, 'Node Type': 'Index Scan' }));
   assert.deepEqual(c.changes.map(x => x.reason), ['access', 'moved']);
   for (const x of c.changes) assert.equal(x.before?.relationName, x.after?.relationName);
+});
+
+test('do not infer fixes from missing costs, estimates, or mixed coverage within a sample', () => {
+  const a = plan(12, 100, 500);
+  const b = { Plan: { 'Node Type': 'Seq Scan', 'Relation Name': 'orders',
+    'Actual Rows': 500, 'Actual Loops': 1, 'Shared Hit Blocks': 100 }, 'Execution Time': 9 };
+  for (const c of [comparePlans(a, b), comparePlans(b, a), comparePlans({ runs: [a, b, a] }, a)]) {
+    assert.equal(c.comparable, false);
+    assert.deepEqual([c.resolved, c.introduced, c.persistent], [[], [], []]);
+    assert.match(formatComparisonForLLM(c), /coverage differs/);
+  }
+  assert.equal(comparePlans({ Plan: { ...b.Plan, 'Plan Rows': 1 } }, b).comparable, false);
+});
+
+test('join strategy and scan order can change while a row estimate warning persists', () => {
+  const scan = (name: string) => ({ ...plan(1).Plan, 'Relation Name': name });
+  const join = (type: string, ...Plans: object[]) => ({ Plan: {
+    'Node Type': type, 'Actual Loops': 1, 'Actual Rows': 536, 'Plan Rows': 6, Plans } });
+  const a = join('Hash Join', scan('a'), { 'Node Type': 'Hash', Plans: [scan('b')] });
+  const b = join('Nested Loop', scan('b'), scan('a'));
+  const c = comparePlans(a, b);
+  assert.deepEqual(c.persistent.map(p => p.before.code), ['row-misestimate']);
+  assert.match(formatComparisonForLLM(c), /Still present: .*89/);
+  assert.deepEqual(comparePlans(a, join('Nested Loop', scan('c'), scan('a'))).persistent, []);
+});
+
+test('shared hit rates are weighted by visits and change in percentage points', () => {
+  const c = comparePlans(plan(10, 0), plan(5, 9));
+  assert.match(formatComparisonForLLM(c), /Shared hit rate \| 0.0% \| 90.0% \| \+90.0 pp/);
+  assert.ok(c.warnings.some(w => w.includes('Cache state')));
 });

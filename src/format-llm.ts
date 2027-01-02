@@ -84,9 +84,12 @@ export function formatNodeForLLM(
       node.rowEstimateDirection === 'exact'
         ? 'exact'
         : `${node.rowEstimateDirection === 'under' ? 'under' : 'over'}estimated ${formatFactor(node.rowEstimateFactor)}`);
-    out.push(`- Rows: actual ${formatCount(node.totalActualRows)} vs est ${formatCount(node.totalPlanRows)} (${dir})`);
+    const actual = node.actualRows === undefined ? 'unavailable' : formatCount(node.totalActualRows);
+    const estimate = node.planRows === undefined ? 'unavailable' : formatCount(node.totalPlanRows);
+    out.push(`- Rows: actual ${actual} vs est ${estimate} (${dir})`);
   } else if (node.neverExecuted) {
-    out.push(`- Execution: never executed (est ${formatCount(node.totalPlanRows)} rows)`);
+    out.push('- Execution: never executed' +
+      (node.planRows === undefined ? '' : ` (est ${formatCount(node.totalPlanRows)} rows)`));
   }
 
   if (parsed.hasBuffers || sumBufferBlocks(node.buffers) > 0) {

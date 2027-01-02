@@ -1421,15 +1421,11 @@ type ComputedMetricFields =
   | 'byNodeType'
   | 'subplanTargets';
 
-// A materialized CTE is listed under its owner, but executes inside the scan
-// requesting its rows. Charge it once, keeping the displayed tree intact.
-// For several scans, the busiest is a heuristic: EXPLAIN lacks a first-reader id.
-function executionChildren(root: PlanNode): Map<PlanNode, PlanNode[]> {
-  const charged = new Map<PlanNode, PlanNode[]>();
+// A CTE producer is displayed under its owner but its work is included in
+// the scans that pull rows from it. Keep the display tree and totals intact.
+function cteReaders(root: PlanNode) {
   const scopes = new Map<string, PlanNode>();
-  const consumers = new Map<PlanNode, PlanNode>();
-  const owners = new Map<PlanNode, PlanNode>();
-  const work = (n: PlanNode) => (n.actualTotalTime ?? 0) * (n.actualLoops ?? 0);
+  const readers = new Map<PlanNode, PlanNode[]>();
   function visit(n: PlanNode) {
     const saved = new Map<string, PlanNode | undefined>();
     for (const c of n.plans) {
@@ -1437,15 +1433,12 @@ function executionChildren(root: PlanNode): Map<PlanNode, PlanNode[]> {
       const name = unquote(c.subplanName.slice(4));
       saved.set(name, scopes.get(name));
       scopes.set(name, c);
-      owners.set(c, n);
     }
     const producer = n.cteName && scopes.get(n.cteName);
     if (producer && n.nodeType === 'CTE Scan' && (n.actualLoops ?? 0) > 0) {
-      const prior = consumers.get(producer);
-      if (!prior || work(n) > work(prior) ||
-          (work(n) === work(prior) && sumBufferBlocks(n.buffers) > sumBufferBlocks(prior.buffers))) {
-        consumers.set(producer, n);
-      }
+      const scans = readers.get(producer) ?? [];
+      scans.push(n);
+      readers.set(producer, scans);
     }
     for (const c of n.plans) visit(c);
     for (const [name, prev] of saved) {
@@ -1454,20 +1447,57 @@ function executionChildren(root: PlanNode): Map<PlanNode, PlanNode[]> {
     }
   }
   visit(root);
-  for (const [producer, scan] of consumers) {
-    const owner = owners.get(producer)!;
-    if (owner === scan) continue;
-    charged.set(owner, (charged.get(owner) ?? owner.plans).filter(c => c !== producer));
-    charged.set(scan, [...(charged.get(scan) ?? scan.plans), producer]);
+  return readers;
+}
+
+// Several readers can each advance a materialized CTE. EXPLAIN reports
+// only their combined producer work. Allocate it in proportion to each
+// reader's residual for *that counter*, never charging more than it has.
+// Carry the remainder forward so whole blocks stay whole and sum exactly.
+function deductCteWork(producer: PlanNode, scans: PlanNode[]) {
+  function deduct(amount: number, get: (n: PlanNode) => number,
+                  set: (n: PlanNode, v: number) => void, integer = false) {
+    if (amount <= 0) return;
+    let capacity = scans.reduce((total, n) => total + get(n), 0);
+    let left = Math.min(amount, capacity);
+    for (const scan of scans) {
+      if (left <= 0 || capacity <= 0) break;
+      const value = get(scan);
+      const share = value === capacity ? left : left * (value / capacity);
+      const charge = Math.min(value, left, integer ? Math.round(share) : share);
+      set(scan, value - charge);
+      capacity -= value;
+      left -= charge;
+    }
   }
-  return charged;
+
+  deduct(producer.inclusiveTimeMs, n => n.exclusiveTimeMs, (n, v) => n.exclusiveTimeMs = v);
+  const io = producer.ioTimings;
+  deduct((io?.totalReadMs ?? 0) + (io?.totalWriteMs ?? 0),
+    n => n.exclusiveIoMs, (n, v) => n.exclusiveIoMs = v);
+  for (const group of ['shared', 'local', 'temp'] as const) {
+    const keys = group === 'temp' ? ['read', 'written'] as const : ['hit', 'read', 'dirtied', 'written'] as const;
+    for (const key of keys) {
+      const counter = (b: BufferStats) => b[group] as Partial<BufferStats['shared']>;
+      deduct(counter(producer.buffers)[key]!, n => counter(n.exclusiveBuffers)[key]!,
+        (n, v) => counter(n.exclusiveBuffers)[key] = v, true);
+    }
+  }
+  for (const scan of scans) finishExclusive(scan);
+}
+
+function finishExclusive(node: PlanNode) {
+  const b = node.exclusiveBuffers;
+  node.exclusiveBufferBlocks = sumBufferBlocks(b);
+  node.exclusiveDiskBlocks = b.shared.read + b.local.read + b.temp.read + b.temp.written;
+  node.exclusiveCpuMs = Math.max(0, node.exclusiveTimeMs - node.exclusiveIoMs);
 }
 
 function computeMetrics(base: Omit<ParsedExplain, ComputedMetricFields>): ParsedExplain {
   const { plan } = base;
 
   const isParallelGather = (n: PlanNode) => n.nodeType === 'Gather' || n.nodeType === 'Gather Merge';
-  const charged = executionChildren(plan);
+  const readers = cteReaders(plan);
 
   // `procs`: number of processes in the parallel section (1 outside one). Under Gather /
   // Gather Merge, PostgreSQL counts loops over all processes, and these processes run at the
@@ -1525,7 +1555,7 @@ function computeMetrics(base: Omit<ParsedExplain, ComputedMetricFields>): Parsed
     }
 
     // Inclusive & exclusive execution time
-    const children = charged.get(node) ?? node.plans;
+    const children = node.plans.filter(c => !readers.has(c));
     const divisor = Math.max(Math.min(procs, loops), 1);
     if (node.actualTotalTime !== undefined && loops > 0) {
       node.inclusiveTimeMs = (node.actualTotalTime * loops) / divisor;
@@ -1564,11 +1594,8 @@ function computeMetrics(base: Omit<ParsedExplain, ComputedMetricFields>): Parsed
     exB.temp.read = Math.max(0, node.buffers.temp.read - sumChild((b) => b.temp.read));
     exB.temp.written = Math.max(0, node.buffers.temp.written - sumChild((b) => b.temp.written));
     node.exclusiveBuffers = exB;
-    node.exclusiveBufferBlocks = sumBufferBlocks(exB);
     node.totalDiskBlocks =
       node.buffers.shared.read + node.buffers.local.read + node.buffers.temp.read + node.buffers.temp.written;
-    node.exclusiveDiskBlocks =
-      exB.shared.read + exB.local.read + exB.temp.read + exB.temp.written;
 
     // I/O timing & estimated CPU* split
     const nodeIo = (node.ioTimings?.totalReadMs ?? 0) + (node.ioTimings?.totalWriteMs ?? 0);
@@ -1577,12 +1604,13 @@ function computeMetrics(base: Omit<ParsedExplain, ComputedMetricFields>): Parsed
       0
     );
     node.exclusiveIoMs = Math.max(0, nodeIo - childIo);
-    node.exclusiveCpuMs = Math.max(0, node.exclusiveTimeMs - node.exclusiveIoMs);
+    finishExclusive(node);
 
     return childCount;
   };
 
   const nodeCount = walkBottomUp(plan);
+  for (const [producer, scans] of readers) deductCteWork(producer, scans);
 
   const effectiveTotalTimeMs =
     base.executionTimeMs && base.executionTimeMs > 0

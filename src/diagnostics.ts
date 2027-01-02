@@ -244,12 +244,18 @@ export function diagnosePlan(parsed: ParsedExplain): Diagnostic[] {
     }
 
     // 10. High loop multiplier
-    if (loops >= 1000 && share >= 15) {
+    const visits = node.exclusiveBuffers.shared.hit + node.exclusiveBuffers.shared.read;
+    const root = parsed.plan.buffers.shared;
+    const visitShare = 100 * visits / Math.max(1, root.hit + root.read);
+    if (loops >= 1000 && (share >= 15 || (visits >= 1000 && visitShare >= 15))) {
+      const byTime = share >= 15;
+      const weight = byTime ? `${share.toFixed(1)}% self time` : `${visitShare.toFixed(1)}% of shared visits`;
       add({
         severity: 'med',
         code: 'high-loops',
-        title: `Executed ${formatCompactCount(loops)} loops (${share.toFixed(1)}% self time)`,
-        detail: `Node ran ${formatCompactCount(loops)} times at ${formatMs(node.actualTotalTime)}/loop.`,
+        title: `Executed ${formatCompactCount(loops)} loops (${weight})`,
+        detail: byTime ? `Node ran ${formatCompactCount(loops)} times at ${formatMs(node.actualTotalTime)}/loop.`
+          : `${formatCompactCount(visits)} shared buffer visits. Check repeated probes even when per-loop timing is missing or rounded.`,
         nodeId: node.id,
         nodeTitle: node.displayTitle,
         metric: `${formatCompactCount(loops)} loops`,

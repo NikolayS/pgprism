@@ -18,7 +18,8 @@ export function renderComparisonPanel(
 
   const body = h('tbody');
   for (const m of c.metrics) {
-    const trend = m.unit === 'rows' || m.before === undefined || m.after === undefined || m.before === m.after
+    const uncertain = m.unit === 'ms' && c.timing !== 'lower' && c.timing !== 'higher';
+    const trend = uncertain || m.unit === 'rows' || m.unit === 'percent' || m.before === undefined || m.after === undefined || m.before === m.after
       ? '' : m.after < m.before ? 'down' : 'up';
     body.appendChild(h('tr', null, h('th', { scope: 'row' }, m.label),
       h('td', null, formatMetric(m, 'before')), h('td', null, formatMetric(m, 'after')),
@@ -27,10 +28,9 @@ export function renderComparisonPanel(
   const head = h('tr', null, ...['Metric', 'Before', 'After', 'Change'].map(t => h('th', { scope: 'col' }, t)));
   root.appendChild(h('div', { className: 'pgp-compare-scroll' },
     h('table', null, h('thead', null, head), body)));
-  if (c.before.count + c.after.count > 2) {
-    root.appendChild(h('div', { className: 'pgp-compare-note' },
-      `Before: ${formatRange(c.before)}. After: ${formatRange(c.after)}. Counters and nodes show one representative run per side.`));
-  }
+  root.appendChild(h('div', { className: 'pgp-compare-note' },
+    `Before: ${formatRange(c.before)}. After: ${formatRange(c.after)}.` +
+    (c.before.count + c.after.count > 2 ? ' Counters and nodes show one representative run per side.' : '')));
 
   function link(side: ComparisonSide, id: string, text: string) {
     const btn = h('button', { type: 'button', className: 'pgp-btn pgp-btn-sm',
@@ -41,16 +41,23 @@ export function renderComparisonPanel(
   showDiagnostics = showDiagnostics && c.comparable;
   const details = h('details', null, h('summary', null,
     `Plan changes (${c.changes.length})` +
-    (showDiagnostics ? ` · Resolved (${c.resolved.length}) · New (${c.introduced.length})` : '')));
+    (showDiagnostics ? ` · Still present (${c.persistent.length}) · After only (${c.introduced.length}) · Before only (${c.resolved.length})` : '')));
   const list = h('div', { className: 'pgp-change-list' });
+  if (showDiagnostics) {
+    function finding(side: ComparisonSide, d: PlanComparison['introduced'][number]) {
+      return link(side, d.nodeId, `${d.title} · ${d.nodeTitle}`);
+    }
+    for (const { before, after } of c.persistent) {
+      list.appendChild(h('div', { className: 'pgp-persistent' },
+        'Still present · ', finding('before', before), ' → ', finding('after', after)));
+    }
+    for (const d of c.introduced) list.appendChild(h('div', null, 'After only · ', finding('after', d)));
+    for (const d of c.resolved) list.appendChild(h('div', null, 'Before only · ', finding('before', d)));
+  }
   for (const { before, after, reason } of c.changes) {
     list.appendChild(h('div', { className: 'pgp-change' },
       before ? link('before', before.id, before.displayTitle) : h('span', null, 'Added'),
       reason === 'conditions' ? 'Conditions' : reason === 'moved' ? 'Moved' : '→', after ? link('after', after.id, after.displayTitle) : h('span', null, 'Removed')));
-  }
-  if (showDiagnostics) {
-    for (const d of c.resolved) list.appendChild(h('div', null, 'Resolved · ', link('before', d.nodeId, d.title)));
-    for (const d of c.introduced) list.appendChild(h('div', null, 'New · ', link('after', d.nodeId, d.title)));
   }
   if (list.childElementCount) {
     details.appendChild(list);

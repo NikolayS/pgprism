@@ -172,7 +172,7 @@ export const PGPRISM_CSS = `
 .pgp-compare td.up { color: var(--pgp-danger); }
 .pgp-compare details { margin-bottom: 8px; }
 .pgp-compare summary { color: var(--pgp-blue); cursor: pointer; font-weight: 500; }
-.pgp-change-list { max-height: 260px; overflow: auto; padding: 6px 0; }
+.pgp-change-list { max-height: 360px; overflow: auto; padding: 6px 0; }
 .pgp-change-list > div { padding: 3px 0; }
 .pgp-change { display: grid; grid-template-columns: 1fr auto 1fr; gap: 8px; align-items: center; }
 .pgp-compare .pgp-change-list button {
@@ -183,6 +183,7 @@ export const PGPRISM_CSS = `
   text-align: left;
 }
 @container (max-width: 480px) {
+  .pgp-compare .pgp-btn, .pgp-compare summary { min-height: 44px; }
   .pgp-compare { padding: 8px 8px 0; }
   .pgp-compare table { font-size: 11px; }
   .pgp-compare th, .pgp-compare td { padding: 5px 3px; }

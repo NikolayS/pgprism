@@ -901,6 +901,13 @@ export function renderPlan(
     const focus = id ? rootEl.querySelector<HTMLElement>(`[data-node-id="${id}"]`) : null;
     if (focus) focus.tabIndex = -1;
     (focus ?? panel?.root.querySelector<HTMLElement>('[aria-pressed="true"]'))?.focus({ preventScroll: true });
+    if (id) {
+      const inspector = rootEl.querySelector('.pgp-inspector');
+      const top = inspector?.getBoundingClientRect().top;
+      if (top !== undefined && (top < 0 || top > window.innerHeight - 160)) {
+        inspector?.scrollIntoView({ block: 'start' });
+      }
+    }
   };
 
   const paint = () => {
@@ -919,13 +926,16 @@ export function renderPlan(
     activeMain = null;
 
     rootEl.setAttribute('data-theme', theme);
-    clearNode(rootEl);
+    // Keep the comparison controls mounted so the change list retains its scroll position.
+    if (comparison && panel?.root.parentNode === rootEl) {
+      while (rootEl.lastChild && rootEl.lastChild !== panel.root) rootEl.lastChild.remove();
+    } else clearNode(rootEl);
 
     if (comparison) {
       panel ??= renderComparisonPanel(comparison, switchPlan,
         currentOpts.showCopyForLlm !== false, currentOpts.showDiagnostics !== false);
       panel.activate(side);
-      rootEl.appendChild(panel.root);
+      if (panel.root.parentNode !== rootEl) rootEl.appendChild(panel.root);
     }
 
     if (currentOpts.showHeader !== false) {

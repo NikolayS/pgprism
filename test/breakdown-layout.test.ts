@@ -1074,6 +1074,12 @@ test('comparison demo links both plan trees, switches back to single mode and ha
         const q = s => sr.querySelector(s);
         result.push(q('.pgp-compare').textContent.includes('737 MiB'), byId('viewer').hidden);
         q('.pgp-compare summary').click();
+        const list = q('.pgp-change-list');
+        result.push(q('.pgp-persistent').textContent.includes('89'), q('.pgp-compare').textContent.includes('Shared hit rate'));
+        list.scrollTop = list.scrollHeight;
+        const atBottom = list.scrollTop;
+        list.querySelector('button:last-of-type').click();
+        result.push(atBottom > 0 && list.scrollTop === atBottom);
         for (const side of ['before', 'after']) {
           const link = q('.pgp-change button[aria-label^="Open ' + side + '"]');
           const title = link.textContent;
@@ -1099,7 +1105,7 @@ test('comparison demo links both plan trees, switches back to single mode and ha
         const a = byId('planInput').value;
         const handle = pgprism.renderPlan(host, a, { compareWith: a, showCopyForLlm:false, theme:'light' });
         result.push(!q('.pgp-compare .pgp-btn-action'), handle.getState().comparisonSide === 'after');
-        q('.pgp-compare button').click();
+        q('.pgp-compare [aria-pressed]').click();
         result.push(handle.getState().comparisonSide === 'before');
         handle.update(a, { compareWith: undefined });
         result.push(!q('.pgp-compare'), handle.getState().comparisonSide === undefined);
@@ -1111,7 +1117,7 @@ test('comparison demo links both plan trees, switches back to single mode and ha
     writeFileSync(page, demo.replace('</body>', () => check + '</body>'));
     const dom = await dumpDomWithRetry(chrome, page, dir);
     const data = /<pre id="results">([\s\S]*?)<\/pre>/.exec(dom)?.[1];
-    assert.deepEqual(JSON.parse(data || '[]'), Array(19).fill(true));
+    assert.deepEqual(JSON.parse(data || '[]'), Array(22).fill(true));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

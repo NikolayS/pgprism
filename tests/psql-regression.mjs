@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { analyzePlan, jsonToText, parsePlan } from '../dist/pgprism.js';
+import { analyzePlan, comparePlans, jsonToText, parsePlan } from '../dist/pgprism.js';
 import { jsonToText as standaloneJsonToText } from '../dist/json-to-text.js';
 
 const PSQL_BIN = process.env.PSQL_BIN || 'psql';
@@ -244,6 +244,35 @@ try {
       expectNodes: ['ModifyTable'],
     },
   ];
+
+  for (const format of ['JSON', 'TEXT']) {
+    const explain = (sql, costs = 'on') => runSql(`
+      SET search_path TO ${SCHEMA};
+      SET max_parallel_workers_per_gather = 0;
+      SET work_mem = '64kB';
+      EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, COSTS ${costs}, FORMAT ${format}) ${sql};
+    `);
+    const sql = 'SELECT id FROM events WHERE id + 0 = 100';
+    const on = explain(sql);
+    const off = explain(sql, 'off');
+    assert.ok(analyzePlan(on).diagnostics.some(d => d.code === 'row-misestimate'));
+    assert.equal(comparePlans(on, off).comparable, false);
+    assert.equal(comparePlans(off, on).comparable, false);
+
+    const root = parsePlan(explain(`WITH r AS MATERIALIZED (SELECT * FROM events)
+      SELECT count(*) FROM (SELECT * FROM r LIMIT 10000) a UNION ALL SELECT count(*) FROM r`)).plan;
+    const nodes = [];
+    function visit(n) { nodes.push(n); n.plans.forEach(visit); }
+    visit(root);
+    assert.equal(nodes.filter(n => n.nodeType === 'CTE Scan').length, 2);
+    for (const group of ['shared', 'temp']) {
+      for (const key of Object.keys(root.buffers[group])) {
+        assert.equal(nodes.reduce((s, n) => s + n.exclusiveBuffers[group][key], 0), root.buffers[group][key],
+          `${format} CTE accounting for ${group}.${key}`);
+      }
+    }
+    console.log(`  PASS mixed cost coverage and split CTE readers (${format})`);
+  }
 
   for (const tc of cases) {
     // Run inside rolled-back transaction so DML/settings don't leak across cases

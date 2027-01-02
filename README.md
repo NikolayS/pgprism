@@ -179,7 +179,8 @@ handle.update(after, { compareWith: undefined }); // return to one plan
 - Inspect **Before** or **After**, or select a change to open its node. `handle.getState().comparisonSide` identifies the active plan. `showCopyForLlm: false` also hides the comparison copy button.
 - **Shared visits** counts shared hits plus reads, expressed in bytes at 8 KiB per visit. Pages can be visited repeatedly. A dash means a value was unavailable. Check result equivalence separately even if row counts match.
 - Timing uses the reported execution time. With three or more timed runs per side the summary checks whether the observed ranges overlap. This is a descriptive check. Control cache state, load and parameters when collecting plans. Counters and findings come from the middle run by time (upper middle for even samples), or the first run if timing is incomplete.
-- Node matching uses tree positions and unique relation/alias or operator matches. A changed join order or duplicate scans can yield ambiguous additions and removals. Resolved and new refer to findings in the selected plans. Differences in ANALYZE, node timing or buffer coverage disable the finding comparison.
+- Node matching uses tree positions, unique relation/alias or operator matches, and pairs of base scans across join strategies. A changed join order or duplicate scans can yield ambiguous matches. **Still present** means a matching node carries the same warning code. **Before only** and **After only** include unmatched nodes. Differences in ANALYZE, COSTS, node timing or buffer coverage across runs disable the finding comparison.
+- Shared visits count hits plus reads, expressed in bytes at 8 KiB per block, including repeat visits. Shared hit rate changes use percentage points (pp). A gap of 20 points or more flags possible cache effects.
 
 ## Views and the `BUFFERS`-first default
 
@@ -205,7 +206,7 @@ You can switch metrics dynamically (`buffers`, `diskReads`, `exclusiveTime`, `in
 - **Node Inspector**: exclusive vs subtree buffer hit ratios, worker tables, clickable **Plan links** to jump directly to `CTE` / `SubPlan` / `InitPlan` targets, and `Copy node`.
 - **Diagnostics**: flags row misestimates (`>= 10x`), filter discards (`>= 80%`), temp spills, lossy bitmaps, index-only heap fetches, worker shortfalls, `Memoize` cache misses, disabled nodes, high JIT share, and missing `BUFFERS`.
 
-The diagnostic list ranks findings within severity by time or buffer share. It distinguishes join filter rejections, expensive triggers and likely deep offsets. Plain `EXPLAIN` can flag **Estimated** repeated probes. Row warnings account for early termination, unavailable bitmap counts, rounded averages and inherited discrepancies. The raw ratio remains available alongside `rowEstimateNote`. For materialized CTEs with several readers, the busiest executed scan approximates where the producer ran.
+The diagnostic list ranks findings within severity by time or buffer share. It distinguishes join filter rejections, expensive triggers and likely deep offsets. Plain `EXPLAIN` can flag **Estimated** repeated probes. Row warnings account for early termination, unavailable bitmap counts, rounded averages and inherited discrepancies. The raw ratio remains available alongside `rowEstimateNote`. For materialized CTEs with several readers, each producer counter is allocated proportionally to the work reported by each executed reader. Individual reader shares are approximate.
 
 ## Supported Postgres 15–19 features
 

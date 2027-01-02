@@ -9,10 +9,11 @@ export interface ComparisonSample {
   representative: PlanAnalysis;
   time?: { min: number; median: number; max: number };
   differentRows: boolean;
+  mixedCoverage: boolean;
 }
 export interface ComparisonMetric {
   label: string;
-  unit: 'ms' | 'blocks' | 'rows' | 'cost';
+  unit: 'ms' | 'blocks' | 'rows' | 'cost' | 'percent';
   before?: number;
   after?: number;
   changePercent?: number;
@@ -31,8 +32,15 @@ export interface PlanComparison {
   warnings: string[];
   changes: NodeChange[];
   comparable: boolean;
+  persistent: { before: Diagnostic; after: Diagnostic }[];
+  /** Findings only seen before. Unmatched nodes may also account for these differences. */
   resolved: Diagnostic[];
   introduced: Diagnostic[];
+}
+
+function coverage({ parsed: p }: PlanAnalysis) {
+  return [p.isAnalyze, p.hasTiming, p.hasCosts, p.plan.planRows !== undefined,
+    p.hasBuffers, !!p.plan.buffersRecorded].join(',');
 }
 
 function sample(input: unknown): ComparisonSample {
@@ -47,15 +55,16 @@ function sample(input: unknown): ComparisonSample {
     return a;
   });
   const count = plans.length;
+  const mixedCoverage = plans.some(a => coverage(a) !== coverage(plans[0]!));
   const differentRows = plans.some(a => a.parsed.plan.actualRows !== plans[0]!.parsed.plan.actualRows);
   const ms = (a: PlanAnalysis) => a.parsed.executionTimeMs!;
   if (!plans.every(a => a.parsed.isAnalyze && Number.isFinite(ms(a)))) {
-    return { count, representative: plans[0]!, differentRows };
+    return { count, representative: plans[0]!, differentRows, mixedCoverage };
   }
   plans.sort((a, b) => ms(a) - ms(b));
   const i = Math.floor(count / 2);
   const median = (ms(plans[i]!) + ms(plans[Math.floor((count - 1) / 2)]!)) / 2;
-  return { count, representative: plans[i]!, differentRows,
+  return { count, representative: plans[i]!, differentRows, mixedCoverage,
     time: { min: ms(plans[0]!), median, max: ms(plans[count - 1]!) } };
 }
 
@@ -64,13 +73,15 @@ function metrics(before: ComparisonSample, after: ComparisonSample): ComparisonM
   function add(label: string, unit: ComparisonMetric['unit'], a?: number, b?: number) {
     if (a === undefined && b === undefined) return;
     rows.push({ label, unit, before: a, after: b,
-      changePercent: a && b !== undefined ? (b - a) / a * 100 : undefined });
+      changePercent: unit !== 'percent' && a && b !== undefined ? (b - a) / a * 100 : undefined });
   }
   const a = before.representative.parsed.plan;
   const b = after.representative.parsed.plan;
   const visits = (n: PlanNode) => n.buffersRecorded ? n.buffers.shared.hit + n.buffers.shared.read : undefined;
   add(before.count + after.count > 2 ? 'Median execution' : 'Execution', 'ms', before.time?.median, after.time?.median);
-  add('Shared visits', 'blocks', visits(a), visits(b));
+  const hitRate = (n: PlanNode) => visits(n) ? 100 * n.buffers.shared.hit / visits(n)! : undefined;
+  add('Shared visits (hits + reads)', 'blocks', visits(a), visits(b));
+  add('Shared hit rate', 'percent', hitRate(a), hitRate(b));
   add('Shared reads', 'blocks', a.buffersRecorded ? a.buffers.shared.read : undefined, b.buffersRecorded ? b.buffers.shared.read : undefined);
   for (const key of ['read', 'written'] as const) {
     add(`Temp ${key}`, 'blocks', a.buffersRecorded ? a.buffers.temp[key] : undefined, b.buffersRecorded ? b.buffers.temp[key] : undefined);
@@ -92,7 +103,22 @@ function positions(root: PlanNode) {
   return result;
 }
 
+// Match a strategy change only for joins of two identifiable base scans.
+// Preserve order for non-inner joins. Never infer a match from estimates.
+function joinInput(n: PlanNode): string | undefined {
+  if (n.relationName && n.nodeType.endsWith('Scan')) return identity(n);
+  if (['Hash', 'Sort', 'Incremental Sort', 'Memoize', 'Materialize', 'Gather', 'Gather Merge'].includes(n.nodeType)
+      && n.plans.length === 1) return joinInput(n.plans[0]!);
+}
+
 function identity(n: PlanNode): string {
+  if (['Nested Loop', 'Hash Join', 'Merge Join'].includes(n.nodeType) && n.plans.length === 2) {
+    const inputs = n.plans.map(joinInput);
+    if (inputs.every(Boolean)) {
+      const type = n.joinType ?? 'Inner';
+      return JSON.stringify(['join', type, type === 'Inner' ? inputs.sort() : inputs, n.subplanName]);
+    }
+  }
   if (n.relationName && n.nodeType.endsWith('Scan')) {
     return JSON.stringify([n.schema, n.relationName, n.alias ?? n.relationName, n.subplanName]);
   }
@@ -141,18 +167,19 @@ function diff(a: PlanAnalysis, b: PlanAnalysis, comparable: boolean) {
   }
   for (const after of right.values()) changes.push({ after, reason: 'added' });
   // Missing instrumentation must never look like a fixed issue.
+  const persistent: PlanComparison['persistent'] = [];
   if (!comparable) {
-    return { changes, resolved: [], introduced: [] };
+    return { changes, persistent, resolved: [], introduced: [] };
   }
   const introduced = [...b.diagnostics];
   const resolved = a.diagnostics.filter(d => {
     const i = introduced.findIndex(e => e.nodeId === matched.get(d.nodeId) && e.code === d.code &&
       (d.code !== 'slow-trigger' || d.metric === e.metric));
     if (i < 0) return true;
-    introduced.splice(i, 1);
+    persistent.push({ before: d, after: introduced.splice(i, 1)[0]! });
     return false;
   });
-  return { changes, resolved, introduced };
+  return { changes, persistent, resolved, introduced };
 }
 
 export function comparePlans(beforeInput: unknown, afterInput: unknown): PlanComparison {
@@ -166,8 +193,12 @@ export function comparePlans(beforeInput: unknown, afterInput: unknown): PlanCom
       first.parsed.plan.actualRows !== second.parsed.plan.actualRows) {
     warnings.push('Row counts differ. Check that the queries return the intended results.');
   }
-  const comparable = first.parsed.isAnalyze === second.parsed.isAnalyze &&
-    first.parsed.hasTiming === second.parsed.hasTiming && first.parsed.hasBuffers === second.parsed.hasBuffers;
+  const rows = metrics(before, after);
+  const hits = rows.find(m => m.unit === 'percent');
+  if (hits?.before !== undefined && hits.after !== undefined && Math.abs(hits.before - hits.after) >= 20) {
+    warnings.push('Shared hit rates differ by at least 20 percentage points. Cache state may affect timings.');
+  }
+  const comparable = !before.mixedCoverage && !after.mixedCoverage && coverage(first) === coverage(second);
   if (!comparable) warnings.push('Measurement coverage differs. Diagnostic changes are unavailable.');
   const a = before.time;
   const b = after.time;
@@ -186,21 +217,27 @@ export function comparePlans(beforeInput: unknown, afterInput: unknown): PlanCom
     timing = b.max < a.min ? 'lower' : 'higher';
     summary = `Every after measurement was ${timing} than every before measurement.`;
   }
-  return { before, after, timing, summary, warnings, metrics: metrics(before, after), comparable, ...diff(first, second, comparable) };
+  return { before, after, timing, summary, warnings, metrics: rows, comparable, ...diff(first, second, comparable) };
 }
 
 export function formatMetric(row: ComparisonMetric, side: ComparisonSide): string {
   const n = row[side];
   if (n === undefined) return '—';
+  if (row.unit === 'percent') return `${n.toFixed(1)}%`;
   return row.unit === 'ms' ? formatMs(n) : row.unit === 'blocks' ? formatBlocks(n) : formatCount(n);
 }
 
 export function formatChange(row: ComparisonMetric): string {
   const pct = row.changePercent;
   if (row.before === undefined || row.after === undefined) return '—';
+  if (row.unit === 'percent') {
+    const points = row.after - row.before;
+    const sign = points > 0 ? '+' : points < 0 ? '−' : '';
+    return sign + (points && Math.abs(points) < 0.1 ? '<0.1' : Math.abs(points).toFixed(1)) + ' pp';
+  }
   if (row.before === row.after) return '0%';
   if (pct === undefined) return 'From zero';
-  if (pct < -99.95 && row.after > 0) return '↓ >99.9%';
+  if (pct <= -99.95 && row.after > 0) return '−99.9…%';
   return (pct > 0 ? '+' : '−') + (Math.abs(pct) < 0.1 ? '<0.1' : +Math.abs(pct).toFixed(1)) + '%';
 }
 
@@ -221,7 +258,10 @@ export function formatComparisonForLLM(c: PlanComparison): string {
   out.push('', '## Plan changes');
   for (const x of c.changes) out.push(`- ${x.reason}: ${label(x.before)} → ${label(x.after)}`);
   if (!c.changes.length) out.push('No structural changes detected.');
-  for (const d of c.resolved) out.push(`- Resolved: ${d.title} (${d.nodeTitle})`);
-  for (const d of c.introduced) out.push(`- New: ${d.title} (${d.nodeTitle})`);
+  for (const { before, after } of c.persistent) {
+    out.push(`- Still present: ${before.title} (${before.nodeTitle}) → ${after.title} (${after.nodeTitle})`);
+  }
+  for (const d of c.resolved) out.push(`- Before only: ${d.title} (${d.nodeTitle})`);
+  for (const d of c.introduced) out.push(`- After only: ${d.title} (${d.nodeTitle})`);
   return out.join('\n');
 }

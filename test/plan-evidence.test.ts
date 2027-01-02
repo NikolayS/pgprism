@@ -109,3 +109,38 @@ test('rounded zero over hundreds of loops is not evidence of exactly zero rows',
   assert.deepEqual(findings(scan), []);
   assert.match(formatForLLM({ Plan: scan }, { nodeId: 'n0' }), /round to zero/);
 });
+
+test('two readers advance one CTE across different counters without double-counting', () => {
+  function counters(total: number, hit: number, read: number, written: number) {
+    return { 'Actual Total Time': total, 'Shared Hit Blocks': hit, 'Local Read Blocks': read,
+      'Temp Written Blocks': written, 'I/O Read Time': total / 2 };
+  }
+  const producer = { ...node('Seq Scan', 10, 10), ...counters(6, 7, 5, 1),
+    'Parent Relationship': 'InitPlan', 'Subplan Name': 'CTE q' };
+  const scan = { ...node('CTE Scan', 10, 10), 'CTE Name': 'q' };
+  const input = { Plan: { ...node('Append', 20, 20, producer,
+    { ...scan, ...counters(4, 3, 0, 1) }, { ...scan, ...counters(6, 4, 5, 1) }),
+    ...counters(11, 7, 5, 2) } };
+  const root = parsePlan(input).plan;
+  const all = [root, ...root.plans];
+  const sum = (f: (n: PlanNode) => number) => all.reduce((a, n) => a + f(n), 0);
+  assert.equal(sum(n => n.exclusiveBuffers.shared.hit), 7);
+  assert.equal(sum(n => n.exclusiveBuffers.local.read), 5);
+  assert.equal(sum(n => n.exclusiveBuffers.temp.written), 2);
+  assert.ok(all.every(n => Number.isInteger(n.exclusiveBuffers.temp.written)));
+  assert.equal(sum(n => n.exclusiveTimeMs), 11);
+  assert.equal(sum(n => n.exclusiveIoMs), 5.5);
+});
+
+test('expensive repeated probes still surface with missing or rounded timing', () => {
+  for (const time of [undefined, 0]) {
+    const scan = { ...node('Index Scan', 1, 1), 'Actual Loops': 100000, 'Actual Total Time': time };
+    const check = (hits: number) => findings({ ...scan, 'Shared Hit Blocks': hits }).some(d => d.code === 'high-loops');
+    assert.equal(check(300000), true);
+    assert.equal(check(999), false);
+  }
+});
+
+test('costs off does not invent zero estimated rows', () => {
+  assert.match(formatForLLM('Seq Scan on q  (actual rows=2 loops=1)', { nodeId: 'n0' }), /est unavailable/);
+});
