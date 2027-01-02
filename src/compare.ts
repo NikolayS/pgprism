@@ -40,7 +40,7 @@ export interface PlanComparison {
 
 function coverage({ parsed: p }: PlanAnalysis) {
   return [p.isAnalyze, p.hasTiming, p.hasCosts, p.plan.planRows !== undefined,
-    p.hasBuffers, !!p.plan.buffersRecorded].join(',');
+    p.hasBuffers, !!p.plan.buffersRecorded, !!p.plan.ioTimings, p.executionTimeMs !== undefined].join(',');
 }
 
 function sample(input: unknown): ComparisonSample {
@@ -127,7 +127,8 @@ function identity(n: PlanNode): string {
 
 function conditions(n: PlanNode): string {
   return JSON.stringify([n.filter, n.joinFilter, n.indexCond, n.hashCond, n.mergeCond,
-    n.recheckCond, n.oneTimeFilter, n.sortKey, n.groupKey]);
+    n.recheckCond, n.oneTimeFilter, n.tidCond, n.runCondition, n.conflictFilter, n.orderBy,
+    n.sortKey, n.presortedKey, n.groupKey, n.cacheKey, n.samplingMethod, n.samplingParameters, n.repeatableSeed]);
 }
 
 function uniquePositions(nodes: Map<string, PlanNode>) {
@@ -237,7 +238,9 @@ export function formatChange(row: ComparisonMetric): string {
   }
   if (row.before === row.after) return '0%';
   if (pct === undefined) return 'From zero';
-  if (pct <= -99.95 && row.after > 0) return '−99.9…%';
+  if (pct <= -99.95 && row.after > 0) {
+    return pct <= -99.995 ? '<−99.99%' : `−${Math.abs(pct).toFixed(2)}%`;
+  }
   return (pct > 0 ? '+' : '−') + (Math.abs(pct) < 0.1 ? '<0.1' : +Math.abs(pct).toFixed(1)) + '%';
 }
 

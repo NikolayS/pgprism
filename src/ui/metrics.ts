@@ -27,11 +27,12 @@ export function getNodeFlags(node: PlanNode): NodeFlag[] {
   if ((node.lossyHeapBlocks ?? 0) > 0) {
     flags.push({ label: 'Lossy', tone: 'warn' });
   }
-  if (!node.neverExecuted && !node.rowEstimateNote && node.rowEstimateFactor >= 10 && (node.totalActualRows >= 100 || node.totalPlanRows >= 100)) {
+  const factor = node.rowEstimateLowerBound ?? (node.rowEstimateNote ? 0 : node.rowEstimateFactor);
+  if (!node.neverExecuted && factor >= 10 && (node.totalActualRows >= 100 || node.totalPlanRows >= 100)) {
     const arrow = node.rowEstimateDirection === 'under' ? '↑' : '↓';
     flags.push({
-      label: `${arrow}${formatFactor(node.rowEstimateFactor)}`,
-      tone: node.rowEstimateFactor >= 100 ? 'danger' : 'warn',
+      label: `${arrow}${node.rowEstimateLowerBound ? '≥' : ''}${formatFactor(factor)}`,
+      tone: factor >= 100 ? 'danger' : 'warn',
     });
   }
   if (node.exclusiveBuffers.shared.read >= 128) {

@@ -149,6 +149,8 @@ export interface PlanNode {
   /** Raw ratio is retained even when the estimate cannot be assessed. */
   rowEstimateFactor: number;
   rowEstimateNote?: string;
+  /** Conservative bound when a repeated scan reports a rounded zero. */
+  rowEstimateLowerBound?: number;
   rowEstimateDirection: 'exact' | 'over' | 'under';
 
   // Buffers (inclusive directly from PG, exclusive computed)

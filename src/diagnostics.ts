@@ -4,8 +4,12 @@ import { formatBlocks, formatCompactCount, formatFactor, formatKbAsIec, formatMs
 
 const SEV_WEIGHT = { high: 0, med: 1, low: 2 };
 
+function errorFactor(n: PlanNode) {
+  return n.rowEstimateLowerBound ?? (n.rowEstimateNote ? 0 : n.rowEstimateFactor);
+}
+
 function significantError(n: PlanNode): boolean {
-  return !n.neverExecuted && !n.rowEstimateNote && n.rowEstimateFactor >= 10 &&
+  return !n.neverExecuted && errorFactor(n) >= 10 &&
     (n.totalActualRows >= 100 || n.totalPlanRows >= 100 || n.pctExclusiveTime >= 2);
 }
 
@@ -14,7 +18,7 @@ function significantError(n: PlanNode): boolean {
 function inheritedError(n: PlanNode): boolean {
   return n.plans.some(c => !c.subplanName && significantError(c) &&
     c.rowEstimateDirection === n.rowEstimateDirection &&
-    (c.rowEstimateFactor === n.rowEstimateFactor || c.rowEstimateFactor * 10 > n.rowEstimateFactor));
+    (errorFactor(c) === errorFactor(n) || errorFactor(c) * 10 > errorFactor(n)));
 }
 
 export function diagnosePlan(parsed: ParsedExplain): Diagnostic[] {
@@ -48,17 +52,21 @@ export function diagnosePlan(parsed: ParsedExplain): Diagnostic[] {
     // 2. Row estimation mismatch (>= 10x on meaningful nodes)
     if (parsed.isAnalyze && significantError(node) && !inheritedError(node)) {
       const dir = node.rowEstimateDirection === 'under' ? 'underestimated' : 'overestimated';
-      const isZero = !Number.isFinite(node.rowEstimateFactor);
+      const factor = errorFactor(node);
+      const rounded = node.rowEstimateLowerBound !== undefined;
+      const isZero = !Number.isFinite(factor);
       const metricLbl = isZero
         ? `${formatCompactCount(node.totalPlanRows)} vs ${formatCompactCount(node.totalActualRows)}`
-        : formatFactor(node.rowEstimateFactor);
+        : (rounded ? '≥' : '') + formatFactor(factor);
       add({
-        severity: node.rowEstimateFactor >= 100 && (share >= 5 || node.totalActualRows >= 1000) ? 'high' : 'med',
+        severity: factor >= 100 && (share >= 5 || node.totalActualRows >= 1000) ? 'high' : 'med',
         code: 'row-misestimate',
         title: isZero
           ? `Estimated ${formatCompactCount(node.totalPlanRows)} rows, returned ${formatCompactCount(node.totalActualRows)}`
-          : `Row estimate ${dir} by ${formatFactor(node.rowEstimateFactor)}`,
-        detail: `Expected ${formatCompactCount(node.totalPlanRows)} rows total, got ${formatCompactCount(node.totalActualRows)}.`,
+          : `Row estimate ${dir} by ${rounded ? 'at least ' : ''}${formatFactor(factor)}`,
+        detail: rounded
+          ? `Expected ${formatCompactCount(node.planRows!)} rows per loop. A reported average of zero can hide up to 0.5 rows per loop.`
+          : `Expected ${formatCompactCount(node.totalPlanRows)} rows total, got ${formatCompactCount(node.totalActualRows)}.`,
         nodeId: node.id,
         nodeTitle: node.displayTitle,
         metric: metricLbl,

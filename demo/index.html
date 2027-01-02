@@ -1246,6 +1246,8 @@ Execution Time: 5701.668 ms`
     viewer.hidden = false;
   }
 
+  const splitRuns = text => text.trim().split(/^[ \t]*---[ \t]*$/m).map(run => run.trim());
+
   function compare() {
     errEl.textContent = '';
     try {
@@ -1253,7 +1255,7 @@ Execution Time: 5701.668 ms`
       const before = inputEl.value.trim();
       const after = afterInput.value.trim();
       if (!before || !after) throw new Error('Paste both a before and an after plan.');
-      const runs = text => ({ runs: text.split(/^\s*---\s*$/m) });
+      const runs = text => ({ runs: splitRuns(text) });
       if (comparisonHandle) comparisonHandle.update(runs(after), { compareWith: runs(before) });
       else comparisonHandle = pgprism.renderPlan(comparison, runs(after), { compareWith: runs(before) });
       activeId = null;
@@ -1323,7 +1325,7 @@ Execution Time: 5701.668 ms`
   document.getElementById('applyPlanBtn').addEventListener('click', () => {
     errEl.textContent = '';
     try {
-      const txt = inputEl.value.trim();
+      const txt = splitRuns(inputEl.value)[0];
       if (!txt) throw new Error('Paste an EXPLAIN plan first, as text or JSON.');
       pgprism.parsePlan(txt);
       singlePlan();

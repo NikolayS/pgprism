@@ -296,6 +296,7 @@ export function renderInspector(
     ['One-Time Filter', node.oneTimeFilter],
     ['Window', node.windowDef],
     ['Run Condition', node.runCondition],
+    ['Conflict Filter', node.conflictFilter],
     ['Cache Key', node.cacheKey],
     ['Sort Key', node.sortKey?.join(', ')],
     ['Presorted Key', node.presortedKey?.join(', ')],

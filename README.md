@@ -179,8 +179,8 @@ handle.update(after, { compareWith: undefined }); // return to one plan
 - Inspect **Before** or **After**, or select a change to open its node. `handle.getState().comparisonSide` identifies the active plan. `showCopyForLlm: false` also hides the comparison copy button.
 - **Shared visits** counts shared hits plus reads, expressed in bytes at 8 KiB per visit. Pages can be visited repeatedly. A dash means a value was unavailable. Check result equivalence separately even if row counts match.
 - Timing uses the reported execution time. With three or more timed runs per side the summary checks whether the observed ranges overlap. This is a descriptive check. Control cache state, load and parameters when collecting plans. Counters and findings come from the middle run by time (upper middle for even samples), or the first run if timing is incomplete.
-- Node matching uses tree positions, unique relation/alias or operator matches, and pairs of base scans across join strategies. A changed join order or duplicate scans can yield ambiguous matches. **Still present** means a matching node carries the same warning code. **Before only** and **After only** include unmatched nodes. Differences in ANALYZE, COSTS, node timing or buffer coverage across runs disable the finding comparison.
-- Shared visits count hits plus reads, expressed in bytes at 8 KiB per block, including repeat visits. Shared hit rate changes use percentage points (pp). A gap of 20 points or more flags possible cache effects.
+- Node matching uses tree positions, unique relation/alias or operator matches, and pairs of base scans across join strategies. A changed join order or duplicate scans can yield ambiguous matches. **Still present** means a matching node carries the same warning code. **Before only** and **After only** include unmatched nodes. Differences in ANALYZE, COSTS, execution summary, node timing, I/O timing or buffer coverage across runs disable the finding comparison.
+- Shared hit rate changes use percentage points (pp). A gap of 20 points or more flags possible cache effects.
 
 ## Views and the `BUFFERS`-first default
 

@@ -1035,7 +1035,7 @@ export function renderPlan(
             const active = mv === metric || (mv === 'exclusiveTime' && metric === 'inclusiveTime');
             const b = h('button', { type: 'button', className: `pgp-btn pgp-btn-sm ${active ? 'active' : ''}` }, ml);
             b.addEventListener('click', () => {
-              metric = mv;
+              currentOpts.metric = metric = mv;
               emitState();
               paint();
             });
@@ -1048,7 +1048,7 @@ export function renderPlan(
               metricOpts,
               metric,
               (nextMetric, viaKeyboard) => {
-                metric = nextMetric;
+                currentOpts.metric = metric = nextMetric;
                 emitState();
                 paint();
                 if (viaKeyboard) {
@@ -1267,6 +1267,7 @@ export function renderPlan(
       paint();
     },
     setMetric(m: MetricMode | 'auto') {
+      currentOpts.metric = m;
       metric = resolveMetric(parsed, m);
       emitState();
       paint();

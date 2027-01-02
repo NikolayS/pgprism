@@ -123,6 +123,9 @@ export function formatNodeForLLM(
     ['Join Filter', node.joinFilter],
     ['Filter', node.filter],
     ['One-Time Filter', node.oneTimeFilter],
+    ['Run Condition', node.runCondition],
+    ['TID Cond', node.tidCond],
+    ['Conflict Filter', node.conflictFilter],
     ['Sort Key', node.sortKey?.join(', ')],
     ['Group Key', node.groupKey?.join(', ')],
   ].filter((x): x is [string, string] => Boolean(x[1]));

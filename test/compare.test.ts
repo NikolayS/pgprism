@@ -108,3 +108,26 @@ test('shared hit rates are weighted by visits and change in percentage points', 
   assert.match(formatComparisonForLLM(c), /Shared hit rate \| 0.0% \| 90.0% \| \+90.0 pp/);
   assert.ok(c.warnings.some(w => w.includes('Cache state')));
 });
+
+test('missing execution or I/O timings cannot resolve slow triggers or slow reads', () => {
+  const trigger = `Delete on orders  (actual time=0.000..1.000 rows=0 loops=1)
+Trigger for constraint items_fk on orders: time=10.000 calls=3`;
+  const scan = `Seq Scan on q  (actual time=0.000..10.000 rows=1 loops=1)
+  Buffers: shared read=1`;
+  for (const [full, partial] of [
+    [trigger + '\nExecution Time: 12.000 ms', trigger],
+    [scan + '\n  I/O Timings: read=9.810', scan],
+  ] as const) {
+    assert.equal(comparePlans(full, partial).comparable, false);
+    assert.equal(comparePlans({ runs: [full, partial] }, full).comparable, false);
+  }
+});
+
+test('changed window conditions are visible even when operators stay the same', () => {
+  const window = `WindowAgg  (cost=0.29..500.00 rows=10000 width=12) (actual rows=5 loops=1)
+  Run Condition: (row_number() OVER (?) <= 5)
+  ->  Index Scan using q_idx on q  (cost=0.29..200.00 rows=10000 width=4) (actual rows=7 loops=1)`;
+  const c = comparePlans(window, window.replace('<= 5', '<= 1000'));
+  assert.deepEqual(c.changes.map(x => x.reason), ['conditions']);
+  assert.ok(c.before.representative.parsed.plan.plans[0]?.rowEstimateNote?.includes('early'));
+});

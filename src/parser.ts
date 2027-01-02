@@ -1341,7 +1341,7 @@ function parseTextPlan(raw: string): Omit<ParsedExplain, ComputedMetricFields> {
     } else if (trimmed.startsWith('Query Parameters:')) {
       queryParameters = trimmed.slice('Query Parameters:'.length).trim();
     } else if (trimmed.startsWith('Trigger')) {
-      const m = /^Trigger(?:\s+(?!for constraint )(.+?))?(?:\s+for constraint\s+(\S+))?(?:\s+on\s+(\S+))?:\s*(?:time=(\d+(?:\.\d+)?)\s+)?calls=(\d+)$/.exec(trimmed);
+      const m = /^Trigger(?:\s+(?!for constraint )(.+?))?(?:\s+for constraint\s+(.+?))?(?:\s+on\s+(.+?))?:\s*(?:time=(\d+(?:\.\d+)?)\s+)?calls=(\d+)$/.exec(trimmed);
       if (m) {
         triggers.push({
           name: m[1] ?? m[2] ?? 'Trigger',
@@ -1493,11 +1493,51 @@ function finishExclusive(node: PlanNode) {
   node.exclusiveCpuMs = Math.max(0, node.exclusiveTimeMs - node.exclusiveIoMs);
 }
 
+// Follow demand through the execution tree. A lazy materialized CTE can
+// stop early only if *all* executed readers could have stopped early.
+function partialInputs(root: PlanNode, readers: Map<PlanNode, PlanNode[]>) {
+  const partial = new Set<PlanNode>();
+  const producerOf = new Map<PlanNode, PlanNode>();
+  const pending = new Map<PlanNode, number>();
+  for (const [producer, scans] of readers) {
+    pending.set(producer, scans.length);
+    for (const scan of scans) producerOf.set(scan, producer);
+  }
+  function mark(n: PlanNode) {
+    if (partial.has(n)) return;
+    partial.add(n);
+    const producer = producerOf.get(n);
+    if (producer) {
+      const remaining = pending.get(producer)! - 1;
+      pending.set(producer, remaining);
+      if (!remaining) mark(producer);
+    }
+    // These operators consume all input before returning their first row.
+    if (n.nodeType === 'Sort' || n.nodeType === 'Hash' ||
+        (n.nodeType === 'Aggregate' && ['Plain', 'Hashed'].includes(n.strategy ?? ''))) return;
+    for (const child of n.plans) if (child.parentRelationship !== 'InitPlan') mark(child);
+  }
+  function visit(n: PlanNode) {
+    for (const child of n.plans) {
+      const probe = child.parentRelationship === 'Inner' && n.nodeType === 'Nested Loop' &&
+        (n.innerUnique || n.joinType === 'Semi' || n.joinType === 'Anti');
+      if (child.parentRelationship !== 'InitPlan' && (n.nodeType === 'Limit' ||
+          n.nodeType === 'Merge Join' || n.runCondition || probe || child.parentRelationship === 'SubPlan')) {
+        mark(child);
+      }
+      visit(child);
+    }
+  }
+  visit(root);
+  return partial;
+}
+
 function computeMetrics(base: Omit<ParsedExplain, ComputedMetricFields>): ParsedExplain {
   const { plan } = base;
 
   const isParallelGather = (n: PlanNode) => n.nodeType === 'Gather' || n.nodeType === 'Gather Merge';
   const readers = cteReaders(plan);
+  const partial = partialInputs(plan, readers);
 
   // `procs`: number of processes in the parallel section (1 outside one). Under Gather /
   // Gather Merge, PostgreSQL counts loops over all processes, and these processes run at the
@@ -1505,11 +1545,8 @@ function computeMetrics(base: Omit<ParsedExplain, ComputedMetricFields>): Parsed
   // number of processes that ran the node (at most `loops`: e.g. a Parallel Append member run
   // by one worker). A parent cannot finish before its slowest child, so in a parallel section
   // its time is at least that child's time.
-  const walkBottomUp = (node: PlanNode, procs = 1, partial = false): number => {
+  const walkBottomUp = (node: PlanNode, procs = 1): number => {
     const gather = isParallelGather(node);
-    // A full sort or hash consumes its input even if LIMIT stops reading its output.
-    const blocks = node.nodeType === 'Sort' || node.nodeType === 'Hash' ||
-      (node.nodeType === 'Aggregate' && ['Plain', 'Hashed'].includes(node.strategy ?? ''));
     let childCount = 1;
     for (const c of node.plans) {
       const startsParallel =
@@ -1517,11 +1554,7 @@ function computeMetrics(base: Omit<ParsedExplain, ComputedMetricFields>): Parsed
       const childProcs = startsParallel
         ? Math.max((c.actualLoops ?? 1) / Math.max(node.actualLoops ?? 1, 1), 1)
         : procs;
-      const innerProbe = c.parentRelationship === 'Inner' && node.nodeType === 'Nested Loop' &&
-        (node.innerUnique || node.joinType === 'Semi' || node.joinType === 'Anti');
-      const mayStop = (partial && !blocks) || node.nodeType === 'Limit' ||
-        node.nodeType === 'Merge Join' || innerProbe || c.parentRelationship === 'SubPlan';
-      childCount += walkBottomUp(c, childProcs, c.parentRelationship !== 'InitPlan' && mayStop);
+      childCount += walkBottomUp(c, childProcs);
     }
 
     const loops = node.actualLoops ?? 0;
@@ -1548,10 +1581,13 @@ function computeMetrics(base: Omit<ParsedExplain, ComputedMetricFields>): Parsed
       node.rowEstimateNote = 'Bitmap row counts unavailable';
     } else if (node.planRows === undefined || node.actualRows === undefined) {
       node.rowEstimateNote = 'Row counts unavailable';
-    } else if (loops > 1 && node.actualRows === 0 && node.planRows > 0) {
-      node.rowEstimateNote = 'Per-loop average may round to zero';
-    } else if (partial && node.rowEstimateDirection === 'over') {
+    } else if (partial.has(node) && node.rowEstimateDirection === 'over') {
       node.rowEstimateNote = 'Input may have stopped early';
+    } else if (loops > 1 && node.actualRows === 0 && node.planRows > 0) {
+      // Older EXPLAIN formats round averages to whole rows. Even there,
+      // a displayed zero means at most half a row per execution.
+      node.rowEstimateLowerBound = node.planRows / 0.5;
+      node.rowEstimateNote = 'Per-loop average may round to zero';
     }
 
     // Inclusive & exclusive execution time

@@ -259,6 +259,12 @@ try {
     assert.equal(comparePlans(on, off).comparable, false);
     assert.equal(comparePlans(off, on).comparable, false);
 
+    const lazy = analyzePlan(explain('WITH r AS MATERIALIZED (SELECT * FROM events) SELECT * FROM r LIMIT 1'));
+    assert.ok(!lazy.diagnostics.some(d => d.code === 'row-misestimate'), `${format} lazy CTE`);
+    const window = analyzePlan(explain(`SELECT * FROM (
+      SELECT id, row_number() OVER (ORDER BY id) AS rn FROM events
+    ) ranked WHERE rn <= 5`));
+    assert.ok(!window.diagnostics.some(d => d.nodeTitle.includes('Index') && d.code === 'row-misestimate'));
     const root = parsePlan(explain(`WITH r AS MATERIALIZED (SELECT * FROM events)
       SELECT count(*) FROM (SELECT * FROM r LIMIT 10000) a UNION ALL SELECT count(*) FROM r`)).plan;
     const nodes = [];
@@ -271,7 +277,7 @@ try {
           `${format} CTE accounting for ${group}.${key}`);
       }
     }
-    console.log(`  PASS mixed cost coverage and split CTE readers (${format})`);
+    console.log(`  PASS mixed cost coverage, window cutoff, lazy and split CTE readers (${format})`);
   }
 
   for (const tc of cases) {

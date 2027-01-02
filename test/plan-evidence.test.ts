@@ -88,6 +88,9 @@ Trigger for constraint items_fk on orders: time=10.000 calls=3
 Execution Time: 12.000 ms`;
   const d = analyzePlan(txt).diagnostics.find(x => x.code === 'slow-trigger');
   assert.equal(d?.metric, 'items_fk');
+  const spaced = parsePlan(txt.replace('items_fk on orders', 'items fk on order history')).triggers[0]!;
+  assert.equal(spaced.constraintName, 'items fk');
+  assert.equal(spaced.relation, 'order history');
   assert.match(d!.detail, /referencing columns/);
 });
 
@@ -143,4 +146,24 @@ test('expensive repeated probes still surface with missing or rounded timing', (
 
 test('costs off does not invent zero estimated rows', () => {
   assert.match(formatForLLM('Seq Scan on q  (actual rows=2 loops=1)', { nodeId: 'n0' }), /est unavailable/);
+});
+
+test('lazy CTE production may stop early unless another reader requires all rows', () => {
+  const producer = { ...node('Seq Scan', 10000, 1), 'Parent Relationship': 'InitPlan', 'Subplan Name': 'CTE q' };
+  const scan = { ...node('CTE Scan', 10000, 1), 'CTE Name': 'q' };
+  const limit = node('Limit', 1, 1, scan);
+  const check = (...inputs: object[]) => parsePlan({ Plan: node('Append', 1, 1, producer, ...inputs) })
+    .plan.plans[0]!.rowEstimateNote;
+  assert.match(check(limit)!, /early/);
+  assert.match(check(limit, limit)!, /early/);
+  assert.equal(check(limit, scan), undefined);
+  assert.equal(check(limit, node('Limit', 1, 1, node('Sort', 10000, 1, scan))), undefined);
+});
+
+test('rounded zero still supports a lower bound on large overestimates', () => {
+  const scan = { ...node('Index Scan', 1000, 0), 'Actual Loops': 100 };
+  assert.match(findings(scan)[0]!.title, /at least 2,000×/);
+  assert.equal(getNodeFlags(parsePlan({ Plan: scan }).plan)[0]?.label, '↓≥2,000×');
+  assert.deepEqual(findings(node('Limit', 1, 0, scan)), []);
+  assert.deepEqual(findings({ ...scan, 'Plan Rows': 4 }), []);
 });
