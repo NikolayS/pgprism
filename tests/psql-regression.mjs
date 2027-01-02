@@ -329,8 +329,8 @@ try {
       SELECT id, row_number() OVER (ORDER BY id) AS rn FROM events
     ) ranked WHERE rn <= 5`));
     assert.ok(!window.diagnostics.some(d => d.nodeTitle.includes('Index') && d.code === 'row-misestimate'));
-    const root = parsePlan(explain(`WITH r AS MATERIALIZED (SELECT * FROM events)
-      SELECT count(*) FROM (SELECT * FROM r LIMIT 10000) a UNION ALL SELECT count(*) FROM r`)).plan;
+    const root = parsePlan(explain(`WITH "stage one" AS MATERIALIZED (SELECT * FROM events)
+      SELECT count(*) FROM (SELECT * FROM "stage one" LIMIT 10000) a UNION ALL SELECT count(*) FROM "stage one"`)).plan;
     const nodes = [];
     function visit(n) { nodes.push(n); n.plans.forEach(visit); }
     visit(root);

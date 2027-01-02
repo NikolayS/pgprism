@@ -669,3 +669,18 @@ test('sort spills above a pruned Append persist only for overlapping partitions'
     .replace('on events_2', 'on events_5 events_2').replace('on events_3', 'on events_6 events_3');
   assert.equal(comparePlans(all, other).matches.length, 0);
 });
+
+test('multiword CTE names preserve the producer and shared work across formats', () => {
+  const stats = (hits: number) => ({ 'Actual Rows': 1, 'Actual Loops': 1, 'Shared Hit Blocks': hits });
+  for (const name of ['stage one', 'stage "two"', 'stage.three']) {
+    const json = { Plan: { 'Node Type': 'Limit', ...stats(111), Plans: [
+      { 'Node Type': 'Seq Scan', 'Relation Name': 't', 'Subplan Name': 'CTE ' + name,
+        'Parent Relationship': 'InitPlan', ...stats(100) },
+      { 'Node Type': 'CTE Scan', 'CTE Name': name, Alias: name, ...stats(110) },
+    ] } };
+    const c = comparePlans(json, jsonToText(json));
+    assert.equal(c.matches.length, 3);
+    assert.deepEqual(c.changes, []);
+    assert.equal(c.matches.reduce((sum, m) => sum + m.after.exclusiveBuffers.shared.hit, 0), 111);
+  }
+});
