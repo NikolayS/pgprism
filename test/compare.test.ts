@@ -154,3 +154,12 @@ test('an unqualified recursive worktable is compatible with VERBOSE base scans',
   assert.equal(comparePlans(a, a).comparable, true);
   assert.deepEqual(comparePlans(a, a.replace('id < 5', 'id < 10')).changes.map(x => x.reason), ['conditions']);
 });
+
+test('a cached TEXT run need not print an I/O timing line', () => {
+  const head = 'Seq Scan on orders  (actual time=0.010..10.000 rows=1 loops=1)\n';
+  const cold = head + '  Buffers: shared read=1000\n  I/O Timings: shared read=9.810';
+  const warm = head + '  Buffers: shared hit=20';
+  assert.equal(comparePlans(cold, warm).comparable, true);
+  assert.equal(comparePlans({ runs: [warm, cold] }, warm).comparable, true);
+  assert.equal(comparePlans({ runs: [warm, cold] }, head + '  Buffers: shared read=1').comparable, false);
+});

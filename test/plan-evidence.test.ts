@@ -195,3 +195,12 @@ Execution Time: 12.000 ms`;
   const trigger = analyzePlan(txt).diagnostics.find(d => d.code === 'slow-trigger');
   assert.doesNotMatch(trigger!.detail, /referencing columns/);
 });
+
+test('partitioned window filters and limited bitmap heaps still read the underlying index', () => {
+  const index = node('Index Scan', 100000, 100);
+  const window = { ...node('WindowAgg', 50, 50, index), Window: 'w1 AS (PARTITION BY x ORDER BY y)',
+    'Run Condition': '(row_number() OVER w1 <= 5)' };
+  assert.deepEqual(findings(window).map(d => d.nodeTitle), ['Index Scan']);
+  const bitmap = node('Bitmap Heap Scan', 100000, 1, node('Bitmap Index Scan', 100000, 100));
+  assert.deepEqual(findings(node('Limit', 1, 1, bitmap)).map(d => d.nodeTitle), ['Bitmap Index Scan']);
+});

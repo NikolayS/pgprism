@@ -10,6 +10,8 @@ export interface ComparisonSample {
   time?: { min: number; median: number; max: number };
   differentRows: boolean;
   mixedCoverage: boolean;
+  /** Undefined when no run reports any block reads or writes. */
+  ioTiming?: boolean;
   /** Schema qualification seen on relation nodes across the sample. */
   qualification?: 'qualified' | 'unqualified' | 'mixed';
 }
@@ -43,7 +45,7 @@ export interface PlanComparison {
 
 function coverage({ parsed: p }: PlanAnalysis) {
   return [p.isAnalyze, p.hasTiming, p.hasCosts, p.plan.planRows !== undefined,
-    p.hasBuffers, !!p.plan.buffersRecorded, !!p.plan.ioTimings, p.executionTimeMs !== undefined].join(',');
+    p.hasBuffers, !!p.plan.buffersRecorded, p.executionTimeMs !== undefined].join(',');
 }
 
 function sample(input: unknown): ComparisonSample {
@@ -61,7 +63,7 @@ function sample(input: unknown): ComparisonSample {
   function inspect(n: PlanNode) {
     // TEXT places the worktable name in relationName. Recursive worktables
     // and named tuplestores have no schema even with VERBOSE enabled.
-    if (n.relationName && n.nodeType !== 'WorkTable Scan' && n.nodeType !== 'Named Tuplestore Scan') {
+    if (n.relationName && !['WorkTable Scan', 'Named Tuplestore Scan', 'Table Function Scan'].includes(n.nodeType)) {
       const current = n.schema ? 'qualified' : 'unqualified';
       qualification = qualification && qualification !== current ? 'mixed' : current;
     }
@@ -69,16 +71,22 @@ function sample(input: unknown): ComparisonSample {
   }
   plans.forEach(p => inspect(p.parsed.plan));
   const count = plans.length;
-  const mixedCoverage = plans.some(a => coverage(a) !== coverage(plans[0]!));
+  // TEXT can omit I/O timings on a fully cached run. Only compare
+  // instrumentation where a read or write was actually reported.
+  const io = plans.filter(({ parsed: { plan: n } }) =>
+    Object.values(n.buffers).some(group => group.read || group.written));
+  const ioTiming = io.length ? !!io[0]!.parsed.plan.ioTimings : undefined;
+  const mixedCoverage = plans.some(a => coverage(a) !== coverage(plans[0]!)) ||
+    io.some(a => !!a.parsed.plan.ioTimings !== ioTiming);
   const differentRows = plans.some(a => a.parsed.plan.actualRows !== plans[0]!.parsed.plan.actualRows);
   const ms = (a: PlanAnalysis) => a.parsed.executionTimeMs!;
   if (!plans.every(a => a.parsed.isAnalyze && Number.isFinite(ms(a)))) {
-    return { count, representative: plans[0]!, differentRows, mixedCoverage, qualification };
+    return { count, representative: plans[0]!, differentRows, mixedCoverage, ioTiming, qualification };
   }
   plans.sort((a, b) => ms(a) - ms(b));
   const i = Math.floor(count / 2);
   const median = (ms(plans[i]!) + ms(plans[Math.floor((count - 1) / 2)]!)) / 2;
-  return { count, representative: plans[i]!, differentRows, mixedCoverage, qualification,
+  return { count, representative: plans[i]!, differentRows, mixedCoverage, ioTiming, qualification,
     time: { min: ms(plans[0]!), median, max: ms(plans[count - 1]!) } };
 }
 
@@ -144,7 +152,7 @@ function identity(n: PlanNode): string {
 
 function conditions(n: PlanNode): string {
   return JSON.stringify([n.filter, n.joinFilter, n.indexCond, n.hashCond, n.mergeCond,
-    n.recheckCond, n.oneTimeFilter, n.tidCond, n.runCondition, n.conflictFilter, n.orderBy,
+    n.recheckCond, n.oneTimeFilter, n.tidCond, n.windowDef, n.runCondition, n.conflictFilter, n.orderBy,
     n.sortKey, n.presortedKey, n.groupKey, n.cacheKey, n.samplingMethod, n.samplingParameters, n.repeatableSeed]);
 }
 
@@ -221,7 +229,9 @@ export function comparePlans(beforeInput: unknown, afterInput: unknown): PlanCom
   if (!structureComparable) {
     warnings.push('Schema qualification differs. Use the same VERBOSE setting to compare nodes and findings.');
   }
-  const comparable = structureComparable && !before.mixedCoverage && !after.mixedCoverage && coverage(first) === coverage(second);
+  const sameIo = before.ioTiming === undefined || after.ioTiming === undefined || before.ioTiming === after.ioTiming;
+  const comparable = structureComparable && sameIo && !before.mixedCoverage && !after.mixedCoverage &&
+    coverage(first) === coverage(second);
   if (structureComparable && !comparable) warnings.push('Measurement coverage differs. Diagnostic changes are unavailable.');
   const a = before.time;
   const b = after.time;

@@ -1516,13 +1516,15 @@ function partialInputs(root: PlanNode, readers: Map<PlanNode, PlanNode[]>) {
       if (!remaining) mark(producer);
     }
     // These operators consume all input before returning their first row.
-    if (n.nodeType === 'Sort' || n.nodeType === 'Hash' ||
+    if (n.nodeType === 'Sort' || n.nodeType === 'Hash' || n.nodeType === 'Bitmap Heap Scan' ||
         (n.nodeType === 'Aggregate' && ['Plain', 'Hashed'].includes(n.strategy ?? ''))) return;
     for (const child of n.plans) {
       if (child.parentRelationship !== 'InitPlan' && child.parentRelationship !== 'SubPlan') mark(child);
     }
   }
   function visit(n: PlanNode) {
+    // Partitioned windows must keep reading to find the next partition.
+    const windowStop = n.runCondition && !/\bPARTITION BY\b/i.test(n.windowDef ?? '');
     for (const child of n.plans) {
       const probe = child.parentRelationship === 'Inner' && n.nodeType === 'Nested Loop' &&
         (n.innerUnique || n.joinType === 'Semi' || n.joinType === 'Anti');
@@ -1536,7 +1538,7 @@ function partialInputs(root: PlanNode, readers: Map<PlanNode, PlanNode[]>) {
         const hashed = Array.from(expr.matchAll(/\bhashed\s+(SubPlan\s+\w+)\b/g))
           .some(m => m[1] === child.subplanName);
         if (!hashed) mark(child);
-      } else if (n.nodeType === 'Limit' || n.nodeType === 'Merge Join' || n.runCondition || probe) {
+      } else if (n.nodeType === 'Limit' || n.nodeType === 'Merge Join' || windowStop || probe) {
         mark(child);
       }
       visit(child);
