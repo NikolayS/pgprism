@@ -146,6 +146,8 @@ function renderNodeLines(
   if (node.disabled) {
     pushDetail('Disabled: true');
   }
+  if (node.foreignRelations) pushDetail(`Relations: ${node.foreignRelations}`);
+  if (opts.verbose && node.remoteSql) pushDetail(`Remote SQL: ${node.remoteSql}`);
   if (opts.verbose && node.output && node.output.length > 0) {
     pushDetail(`Output: ${node.output.join(', ')}`);
   }

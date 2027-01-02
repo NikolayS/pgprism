@@ -67,7 +67,7 @@ function coverage({ parsed: p }: PlanAnalysis) {
 
 // Ordered operators and access paths, independent of counters and predicates.
 function shape(node: PlanNode): unknown[] {
-  return [node.displayTitle, subplanLabel(node), node.plans.map(shape)];
+  return [node.displayTitle, node.foreignRelations, subplanLabel(node), node.plans.map(shape)];
 }
 
 function sample(input: unknown, side: string): ComparisonSample {
@@ -210,6 +210,7 @@ function diff(a: PlanAnalysis, b: PlanAnalysis, comparable: boolean) {
       ? before.nodeType !== after.nodeType || before.indexName !== after.indexName ||
         (before.scanDirection ?? 'Forward') !== (after.scanDirection ?? 'Forward') ||
         before.customPlanProvider !== after.customPlanProvider ||
+        (before.operation ?? 'Select') !== (after.operation ?? 'Select') ||
         before.parallelAware !== after.parallelAware || before.asyncCapable !== after.asyncCapable
       : before.displayTitle !== after.displayTitle;
     if (accessChanged) changes.push({ before, after, reason: 'access', conditions });

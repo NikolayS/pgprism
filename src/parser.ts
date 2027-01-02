@@ -190,7 +190,9 @@ export function buildDisplayTitle(node: {
   alias?: string;
 }): string {
   let label = node.nodeType;
-  if (label === 'ModifyTable' && node.operation) {
+  if (label === 'Foreign Scan' && node.operation && node.operation !== 'Select') {
+    label = `Foreign ${node.operation}`;
+  } else if (label === 'ModifyTable' && node.operation) {
     label = node.operation;
   } else if (label === 'Custom Scan' && node.customPlanProvider) {
     label += ` (${node.customPlanProvider})`;
@@ -224,7 +226,7 @@ export function buildDisplayTitle(node: {
     if (node.alias) on = ` on ${quoteIdentifier(node.alias)}`;
   } else if (node.nodeType === 'Values Scan') {
     if (node.alias) on = ` on ${quoteIdentifier(node.alias)}`;
-  } else if (node.nodeType === 'Function Scan') {
+  } else if (node.nodeType === 'Function Scan' || node.nodeType === 'Table Function Scan') {
     if (node.functionName) {
       on = formatScanTarget(node.schema, node.functionName, node.alias, true);
     } else if (node.alias) {
@@ -287,6 +289,8 @@ const NODE_FIELD_SPECS: FieldSpec[] = [
   ['Operation', 'operation', 's'],
   ['Command', 'command', 's'],
   ['Custom Plan Provider', 'customPlanProvider', 's'],
+  ['Relations', 'foreignRelations', 's', 1],
+  ['Remote SQL', 'remoteSql', 's', 1],
   ['Inner Unique', 'innerUnique', 'b', 1],
   ['Single Copy', 'singleCopy', 'b', 1],
   ['Disabled', 'disabled', 'b', 1],
@@ -465,7 +469,7 @@ function parseJsonNode(o: JsonObj, depth: number, counter: { n: number }): PlanN
       }));
   }
 
-  const functionName = str(o['Function Name']);
+  const functionName = str(o['Function Name']) ?? str(o['Table Function Name']);
   if (functionName) {
     node.extra = { ...(node.extra ?? {}), functionName };
   }
@@ -659,7 +663,7 @@ function parseNodeHeader(rawTitle: string, node: PlanNode): void {
 
   const dmlMatch = /^(?:Foreign )?(Insert|Update|Delete|Merge) on (.+)$/.exec(t);
   if (dmlMatch) {
-    node.nodeType = 'ModifyTable';
+    node.nodeType = t.startsWith('Foreign ') ? 'Foreign Scan' : 'ModifyTable';
     node.operation = dmlMatch[1];
     assignTarget(dmlMatch[2]!, node);
     return;

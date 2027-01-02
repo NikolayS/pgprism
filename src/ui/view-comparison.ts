@@ -96,10 +96,11 @@ export function renderComparisonPanel(
   const measured = c.matches.filter(match => match.metrics.length);
   if (measured.length) {
     const nodes = h('div', { className: 'pgp-matches' });
+    if (measured.some(m => m.metrics.length > 3)) nodes.style.setProperty('--pgp-metric-columns', '4');
     const performance = h('details', { className: 'pgp-performance' },
       h('summary', null, `Node performance (${measured.length} matched)`),
       h('div', { className: 'pgp-compare-note' },
-        'Before → after. Time and shared visits include children. Rows include all loops. ' +
+        'Before → after. Time and buffer visits include children. Rows include all loops. ' +
         'A dash means unavailable, including rounded zeros across multiple loops.'),
       nodes);
     // Avoid rendering hundreds of controls for large plans until requested.

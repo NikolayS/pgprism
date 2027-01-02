@@ -74,6 +74,7 @@ export function nodeQualPreview(node: PlanNode): string | undefined {
   if (node.filter) return `Filter: ${node.filter}`;
   if (node.oneTimeFilter) return `One-time: ${node.oneTimeFilter}`;
   if (node.sortKey?.length) return `Sort: ${node.sortKey.join(', ')}`;
+  if (node.foreignRelations) return node.foreignRelations;
   if (node.groupingSets?.length) return node.groupingSets.join(' · ');
   if (node.groupKey?.length) return `Group: ${node.groupKey.join(', ')}`;
   return undefined;

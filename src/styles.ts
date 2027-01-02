@@ -204,7 +204,7 @@ export const PGPRISM_CSS = `
 .pgp-matches { max-height: 360px; overflow: auto; }
 .pgp-match {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 2fr) repeat(var(--pgp-metric-columns, 3), minmax(0, 1fr));
   align-items: center;
   border-top: 1px solid var(--pgp-line);
   gap: 8px;

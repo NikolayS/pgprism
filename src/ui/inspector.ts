@@ -302,6 +302,8 @@ export function renderInspector(
     ['Presorted Key', node.presortedKey?.join(', ')],
     ['Group Key', node.groupKey?.join(', ')],
     ['Grouping Sets', node.groupingSets?.join(' · ')],
+    ['Relations', node.foreignRelations],
+    ['Remote SQL', node.remoteSql],
     ['Function Call', node.functionCall ?? node.tableFunctionCall],
     ['Output', node.output?.join(', ')],
   ].filter((x): x is [string, string] => Boolean(x[1]));

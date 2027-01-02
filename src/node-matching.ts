@@ -6,6 +6,7 @@ const conditionFields = {
   mergeCond: 'Merge Cond', recheckCond: 'Recheck Cond', oneTimeFilter: 'One-Time Filter',
   tidCond: 'TID Cond', windowDef: 'Window', runCondition: 'Run Condition', conflictFilter: 'Conflict Filter',
   orderBy: 'Order By', sortKey: 'Sort Key', presortedKey: 'Presorted Key', groupKey: 'Group Key',
+  remoteSql: 'Remote SQL', functionCall: 'Function Call', tableFunctionCall: 'Table Function Call',
   groupingSets: 'Grouping Sets', cacheKey: 'Cache Key', samplingMethod: 'Sampling Method', samplingParameters: 'Sampling Parameters',
   repeatableSeed: 'Repeatable Seed',
 };
@@ -158,7 +159,7 @@ function indexPlan(root: PlanNode, intern: Intern, names: ReturnType<typeof appe
     // Bitmap index captions omit the index schema. Carry both heap keys
     // through BitmapAnd/Or, including the duplicate check for alias families.
     const children = node.plans.map((child, i) => {
-      const bitmap = node.nodeType === 'Bitmap Heap Scan' && child.nodeType.startsWith('Bitmap');
+      const bitmap = node.nodeType === 'Bitmap Heap Scan' && isPlanInput(child) && child.nodeType.startsWith('Bitmap');
       return visit(child, `${path}.${i}`, bitmap && scan ? scan : scope);
     });
     // InitPlans and SubPlans are separate execution scopes, not join inputs.
@@ -179,6 +180,10 @@ function indexPlan(root: PlanNode, intern: Intern, names: ReturnType<typeof appe
     const identity = scan ?? keys(kind => {
       const inputs = (join?.inputs ?? sources).map(c => c[kind]);
       if (append || join?.type === 'Inner' || join?.type === 'Full') inputs.sort();
+      if (append) return intern(['append', scope[kind], inputs]);
+      if (node.nodeType === 'Foreign Scan') {
+        return intern(['foreign', scope[kind], node.displayTitle, node.foreignRelations ?? node.remoteSql, inputs]);
+      }
       if (join) return intern(['join', scope[kind], join.type, inputs]);
       if (node.nodeType === 'Aggregate') return intern(['aggregate', scope[kind], node.partialMode === 'Partial', inputs]);
       return intern(['node', scope[kind], node.displayTitle, inputs]);

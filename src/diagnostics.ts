@@ -46,7 +46,11 @@ export function diagnosePlan(parsed: ParsedExplain): Diagnostic[] {
     out.push({ id, ...d });
   };
 
+  // TEXT can omit the target on a single-table trigger, even when the
+  // write sits inside a CTE and the root is an aggregate.
+  const writeTargets = new Set<string>();
   const walk = (node: PlanNode) => {
+    if (node.nodeType === 'ModifyTable' && node.relationName) writeTargets.add(node.relationName);
     const share = node.pctExclusiveTime;
     const blockShare = 100 * node.exclusiveBufferBlocks / Math.max(1, parsed.effectiveTotalBufferBlocks);
     impact.set(node.id, Math.max(share, blockShare));
@@ -330,7 +334,7 @@ export function diagnosePlan(parsed: ParsedExplain): Diagnostic[] {
         severity: pct >= 40 ? 'high' : 'med',
         code: 'slow-trigger',
         title: `Trigger ${t.constraintName ?? t.name}${t.relation ? ` on ${t.relation}` : ''} took ${formatMs(t.timeMs)} (${pct.toFixed(0)}%)`,
-        triggerRelation: t.relation ?? parsed.plan.relationName,
+        triggerRelation: t.relation ?? (writeTargets.size === 1 ? writeTargets.values().next().value : undefined),
         detail: `${formatCompactCount(t.calls)} calls.` +
           (t.constraintName && ['Delete', 'Update'].includes(parsed.plan.operation ?? parsed.plan.nodeType)
             ? ' For foreign keys on the referenced table, check indexes on the referencing columns.' : ''),

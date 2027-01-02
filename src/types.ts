@@ -114,6 +114,8 @@ export interface PlanNode {
   operation?: string;
   command?: string;
   customPlanProvider?: string;
+  foreignRelations?: string;
+  remoteSql?: string;
 
   parallelAware: boolean;
   asyncCapable: boolean;

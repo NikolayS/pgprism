@@ -1128,6 +1128,14 @@ test('comparison demo links both plan trees, switches back to single mode and ha
           perf.querySelector('button[aria-label^="Open ' + side + '"]').click();
           result.push(handle.getState().comparisonSide === side, perf.open);
         }
+        host.hidden = false;
+        const local = 'Seq Scan on t  (actual time=0.012..0.036 rows=4 loops=1)\\n  Buffers: local hit=7';
+        handle.update(local, { compareWith: local });
+        const localPerf = q('.pgp-performance');
+        localPerf.open = true;
+        localPerf.dispatchEvent(new Event('toggle'));
+        const metrics = [...localPerf.querySelectorAll('.pgp-node-metric')];
+        result.push(metrics.length === 4, metrics.every(m => m.offsetTop === metrics[0].offsetTop));
         const union = (x, y) => 'Append\\n  ->  Seq Scan on t a\\n        Filter: (id = ' + x +
           ')\\n  ->  Seq Scan on t a_1\\n        Filter: (id = ' + y + ')';
         handle.update(union(23, 7), { compareWith: union(7, 23) });
@@ -1150,7 +1158,7 @@ test('comparison demo links both plan trees, switches back to single mode and ha
     writeFileSync(page, demo.replace('</body>', () => check + '</body>'));
     const dom = await dumpDomWithRetry(chrome, page, dir);
     const data = /<pre id="results">([\s\S]*?)<\/pre>/.exec(dom)?.[1];
-    assert.deepEqual(JSON.parse(data || '[]'), Array(43).fill(true));
+    assert.deepEqual(JSON.parse(data || '[]'), Array(45).fill(true));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

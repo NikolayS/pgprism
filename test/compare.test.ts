@@ -684,3 +684,70 @@ test('multiword CTE names preserve the producer and shared work across formats',
     assert.equal(c.matches.reduce((sum, m) => sum + m.after.exclusiveBuffers.shared.hit, 0), 111);
   }
 });
+
+test('parallel and merge append strategies keep the same enclosing spill', () => {
+  const sort = `Sort  (actual rows=50 loops=1)
+  Sort Method: external merge  Disk: 6000kB`;
+  const serial = `${sort}
+  ->  Append
+        ->  Seq Scan on events_p1 events_1
+        ->  Seq Scan on events_p2 events_2`;
+  const parallel = `${sort}
+  ->  Gather
+        ->  Parallel Append
+              ->  Parallel Seq Scan on events_p2 events_1
+              ->  Parallel Seq Scan on events_p1 events_2`;
+  for (const b of [parallel, serial.replace('Append', 'Merge Append')]) {
+    const c = comparePlans(serial, b);
+    assert.equal(c.matches.length, 4);
+    assert.ok(c.changes.some(m => m.before?.nodeType === 'Append' && m.reason === 'access'));
+    assert.ok(c.persistent.some(m => m.before.code === 'disk-spill'));
+    assert.deepEqual([c.resolved, c.introduced], [[], []]);
+  }
+});
+
+test('bitmap heap scope does not absorb an independent bitmap subplan', () => {
+  const before = `Bitmap Heap Scan on a
+  ->  Bitmap Index Scan on a_idx
+  SubPlan 1
+    ->  Bitmap Heap Scan on b
+          ->  Bitmap Index Scan on b_idx`;
+  const after = `Index Scan using a_idx on a
+  SubPlan 1
+    ->  Bitmap Heap Scan on b
+          ->  Bitmap Index Scan on b_idx`;
+  const c = comparePlans(before, after);
+  assert.deepEqual(c.matches.map(m => m.before.displayTitle),
+    ['Bitmap Heap Scan on a', 'Bitmap Heap Scan on b', 'Bitmap Index Scan on b_idx']);
+});
+
+test('foreign joins retain relation identity and expose SQL changes only in the viewer', () => {
+  const plan = (relations: string, sql: string) => ({ Plan: {
+    'Node Type': 'Foreign Scan', Operation: 'Select', Relations: relations, 'Remote SQL': sql
+  } });
+  const a = plan('(orders) INNER JOIN (customers)', 'SELECT id FROM orders WHERE id = 17');
+  const b = plan('(products) INNER JOIN (regions)', 'SELECT id FROM products');
+  assert.equal(comparePlans(a, b).matches.length, 0);
+  assert.equal(comparePlans(jsonToText(a), jsonToText(b)).matches.length, 0);
+  assert.deepEqual(comparePlans(a, jsonToText(a)).changes, []);
+  const c = comparePlans(a, jsonToText(a).replace('17', '19'));
+  assert.equal(c.changes[0]?.conditions?.[0]?.label, 'Remote SQL');
+  assert.doesNotMatch(formatComparisonForLLM(c), /SELECT id/);
+  const foreign = { Plan: { 'Node Type': 'Foreign Scan', Operation: 'Update', 'Relation Name': 'items' } };
+  assert.deepEqual(comparePlans(foreign, 'Foreign Update on items').changes, []);
+  assert.equal(comparePlans(foreign, 'Foreign Scan on items').changes[0]?.reason, 'access');
+  const xml = { Plan: { 'Node Type': 'Table Function Scan', 'Table Function Name': 'xmltable', Alias: 't' } };
+  assert.deepEqual(comparePlans(xml, 'Table Function Scan on "xmltable" t').changes, []);
+});
+
+test('a single trigger target can be inferred from a write inside a CTE', () => {
+  const before = `Aggregate  (actual rows=1 loops=1)
+  CTE d
+    ->  Delete on orders  (actual rows=1 loops=1)
+  ->  CTE Scan on d  (actual rows=1 loops=1)
+Trigger audit: time=10.000 calls=1
+Execution Time: 12.000 ms`;
+  const c = comparePlans(before, before.replace('audit:', 'audit on orders:'));
+  assert.ok(c.persistent.some(p => p.before.code === 'slow-trigger'));
+  assert.deepEqual([c.resolved, c.introduced], [[], []]);
+});
