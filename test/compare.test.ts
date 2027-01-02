@@ -145,3 +145,12 @@ test('mixed schema qualification cannot imply changed scans or findings', () => 
   }
   assert.equal(comparePlans(b, b.replace('public.', 'other.')).changes.length, 2);
 });
+
+test('an unqualified recursive worktable is compatible with VERBOSE base scans', () => {
+  const a = `Recursive Union  (cost=0.00..90.00 rows=10 width=4)
+  ->  Seq Scan on public.t  (cost=0.00..8.00 rows=1 width=4)
+  ->  WorkTable Scan on r r_1  (cost=0.00..1.00 rows=1 width=4)
+        Filter: (id < 5)`;
+  assert.equal(comparePlans(a, a).comparable, true);
+  assert.deepEqual(comparePlans(a, a.replace('id < 5', 'id < 10')).changes.map(x => x.reason), ['conditions']);
+});

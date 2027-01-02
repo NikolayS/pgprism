@@ -59,7 +59,9 @@ function sample(input: unknown): ComparisonSample {
   });
   let qualification: ComparisonSample['qualification'];
   function inspect(n: PlanNode) {
-    if (n.relationName) {
+    // TEXT places the worktable name in relationName. Recursive worktables
+    // and named tuplestores have no schema even with VERBOSE enabled.
+    if (n.relationName && n.nodeType !== 'WorkTable Scan' && n.nodeType !== 'Named Tuplestore Scan') {
       const current = n.schema ? 'qualified' : 'unqualified';
       qualification = qualification && qualification !== current ? 'mixed' : current;
     }

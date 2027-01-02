@@ -259,13 +259,23 @@ try {
     assert.equal(comparePlans(on, off).comparable, false);
     assert.equal(comparePlans(off, on).comparable, false);
 
+    const recursive = runSql(`
+      SET search_path TO ${SCHEMA};
+      EXPLAIN (ANALYZE, VERBOSE, FORMAT ${format})
+      WITH RECURSIVE r(id) AS (
+        SELECT id FROM events WHERE id = 1
+        UNION ALL SELECT id + 1 FROM r WHERE id < 3
+      ) SELECT * FROM r;
+    `);
+    assert.match(recursive, /WorkTable Scan/);
+    assert.equal(comparePlans(recursive, recursive).comparable, true, `${format} recursive self-comparison`);
     const exists = analyzePlan(explain('SELECT EXISTS (SELECT 1 FROM events)'));
     assert.ok(!exists.diagnostics.some(d => d.code === 'row-misestimate'), `${format} EXISTS`);
     const hashed = explain(`SELECT * FROM events WHERE id < 11 AND id NOT IN
       (SELECT nullif(id, 0) FROM events WHERE id + 0 = 42)`);
     assert.match(hashed, /hashed SubPlan/);
     assert.ok(analyzePlan(hashed).diagnostics.some(d => d.code === 'row-misestimate'), `${format} hash input`);
-    console.log(`  PASS EXISTS and hashed SubPlan (${format})`);
+    console.log(`  PASS recursive self-comparison, EXISTS and hashed SubPlan (${format})`);
     const lazy = analyzePlan(explain('WITH r AS MATERIALIZED (SELECT * FROM events) SELECT * FROM r LIMIT 1'));
     assert.ok(!lazy.diagnostics.some(d => d.code === 'row-misestimate'), `${format} lazy CTE`);
     const window = analyzePlan(explain(`SELECT * FROM (
