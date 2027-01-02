@@ -3,6 +3,7 @@ import {
   type ComparisonSide, type PlanComparison,
 } from '../compare';
 import { h, makeCopyButton } from './dom';
+import { nodeQualPreview } from './metrics';
 
 export function renderComparisonPanel(
   c: PlanComparison,
@@ -67,10 +68,30 @@ export function renderComparisonPanel(
     }
     list.appendChild(row);
   }
+  const unpaired = c.ambiguous.before.length + c.ambiguous.after.length;
   if (list.childElementCount) {
     details.appendChild(list);
     root.appendChild(details);
-  } else if (c.structureComparable) root.appendChild(h('div', { className: 'pgp-compare-note' }, 'No structural changes detected.'));
+  } else if (c.structureComparable && !unpaired) root.appendChild(h('div', { className: 'pgp-compare-note' }, 'No structural changes detected.'));
+
+  if (unpaired) {
+    const nodes = h('div', { className: 'pgp-unpaired' + (unpaired > 12 ? ' pgp-long-list' : '') });
+    for (const side of ['before', 'after'] as const) {
+      const column = h('div', { className: 'pgp-match-links' },
+        h('strong', null, side === 'before' ? 'Before' : 'After'));
+      for (const node of c.ambiguous[side]) {
+        // Selection expands the tree. Use its one-based row number.
+        const row = Number(node.id.slice(1)) + 1;
+        const btn = link(side, node.id, `#${row} · ${node.displayTitle}`);
+        const preview = nodeQualPreview(node);
+        if (preview) btn.appendChild(h('code', null, preview));
+        btn.setAttribute('aria-label', `Open ${side} row ${row}, ${node.displayTitle}${preview ? ', ' + preview : ''}`);
+        column.appendChild(btn);
+      }
+      nodes.appendChild(column);
+    }
+    root.appendChild(h('details', null, h('summary', null, `Unpaired nodes (${unpaired})`), nodes));
+  }
 
   const measured = c.matches.filter(match => match.metrics.length);
   if (measured.length) {

@@ -212,6 +212,20 @@ export const PGPRISM_CSS = `
   overflow-wrap: anywhere;
 }
 .pgp-match-links { display: grid; gap: 4px; }
+.pgp-unpaired {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+  gap: 12px;
+  align-items: start;
+  padding: 6px 0;
+}
+.pgp-unpaired code {
+  display: block;
+  font: 12px/1.5 var(--pgp-mono);
+  color: var(--pgp-ink);
+  white-space: pre-wrap;
+}
+.pgp-long-list { max-height: 65vh; overflow: auto; }
 .pgp-node-metric { font: 12px/1.55 var(--pgp-mono); text-align: right; }
 .pgp-node-metric strong { display: block; }
 @container (max-width: 840px) {
@@ -386,6 +400,34 @@ export const PGPRISM_CSS = `
   border-color: var(--pgp-accent);
   background: rgba(234, 88, 12, 0.12);
 }
+.pgp-manual-copy {
+  width: min(34rem, 94vw);
+  max-height: 90vh;
+  padding: 16px;
+  border: 1px solid var(--pgp-line-strong);
+  border-radius: var(--pgp-radius);
+  background: var(--pgp-surface);
+  color: var(--pgp-ink);
+  font: 14px/1.45 var(--pgp-sans);
+}
+.pgp-manual-copy::backdrop { background: rgb(0 0 0 / 55%); }
+.pgp-manual-copy strong { font-size: 16px; }
+.pgp-manual-copy p { color: var(--pgp-ink-soft); margin: 6px 0 12px; }
+.pgp-manual-copy textarea {
+  display: block;
+  width: 100%;
+  height: min(15rem, 36vh);
+  margin-bottom: 12px;
+  padding: 8px;
+  resize: vertical;
+  background: var(--pgp-bg);
+  color: var(--pgp-ink);
+  border: 1px solid var(--pgp-line-strong);
+  font: 16px/1.4 var(--pgp-mono);
+  user-select: text;
+  -webkit-user-select: text;
+}
+.pgp-manual-copy .pgp-btn { min-height: 44px; font-size: 14px; }
 .pgp-sep {
   display: inline-block;
   width: 1px;
@@ -1167,6 +1209,17 @@ export const PGPRISM_CSS = `
   .pgp-table th:first-child, .pgp-table td:first-child { padding-left: 10px; }
   .pgp-table th:nth-child(5), .pgp-table td:nth-child(5),
   .pgp-table th:nth-child(7), .pgp-table td:nth-child(7) { display: none; }
+}
+@media (any-pointer: coarse) {
+  .pgp-toolbar .pgp-sep { display: none; }
+  .pgp-input, .pgp-select { font-size: 16px; max-width: 100%; }
+  .pgp-root .pgp-btn, .pgp-compare summary, .pgp-dropdown-trigger,
+  .pgp-dropdown-item, .pgp-input { min-height: 44px; }
+  .pgp-btn, .pgp-dropdown-trigger { min-width: 44px; }
+  .pgp-fold-btn { width: 44px; height: 44px; font-size: 14px; }
+  .pgp-fold-spacer { width: 44px; }
+  .pgp-table .pgp-node-cell { min-width: 138px; }
+  .pgp-table .pgp-node-title { flex-basis: 48px; }
 }
 .pgp-error {
   padding: 14px;

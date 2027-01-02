@@ -63,13 +63,52 @@ export function createCopyIcon(): SVGSVGElement {
   return svg;
 }
 
+// A host frame may forbid clipboard writes, and HTTP may lack the API.
+// Keep the text inside this viewer and let the user copy it explicitly.
+function offerManualCopy(btn: HTMLButtonElement, text: string) {
+  const root = btn.closest('.pgp-root');
+  if (!root || root.querySelector('.pgp-manual-copy')) return;
+  const field = h('textarea', { readOnly: true, spellcheck: 'false', 'aria-label': 'Text to copy' });
+  field.value = text;
+  const select = h('button', { type: 'button', className: 'pgp-btn' }, 'Select all');
+  const close = h('button', { type: 'button', className: 'pgp-btn' }, 'Close');
+  const dialog = h('dialog', { className: 'pgp-manual-copy', 'aria-label': 'Copy manually' },
+    h('strong', null, 'Copy manually'),
+    h('p', null, 'Clipboard access is unavailable. Use Copy from the selection menu or press Ctrl+C or ⌘C.'),
+    field, h('div', { className: 'pgp-btn-group' }, select, close));
+  const selectText = () => {
+    field.focus({ preventScroll: true });
+    field.setSelectionRange(0, field.value.length, 'backward');
+    field.scrollTop = 0;
+  };
+  const dismiss = () => {
+    dialog.remove();
+    // The close event is queued. Don't steal focus from a subsequent action.
+    if (document.activeElement === document.body) btn.focus({ preventScroll: true });
+  };
+  select.addEventListener('click', selectText);
+  close.addEventListener('click', () => dialog.close ? dialog.close() : dismiss());
+  dialog.addEventListener('close', dismiss, { once: true });
+  root.appendChild(dialog);
+  // Browsers restore the focused element on close. A tap doesn't always
+  // focus the button that invoked the dialog.
+  btn.focus({ preventScroll: true });
+  if (dialog.showModal) dialog.showModal();
+  else dialog.setAttribute('open', '');
+  selectText();
+}
+
+// A delayed rejection from one action must not open a dialog over a newer
+// action in the same viewer. Separate embeds have independent lifetimes.
+const lastCopy = new WeakMap<Element, object>();
+
 export function makeCopyButton(
   label: string,
   getText: () => string,
   title?: string,
   small = false
 ): HTMLButtonElement {
-  const lbl = h('span', null, label);
+  const lbl = h('span', { 'aria-live': 'polite' }, label);
   const btn = h(
     'button',
     {
@@ -80,17 +119,26 @@ export function makeCopyButton(
     createCopyIcon(),
     lbl
   );
-  btn.addEventListener('click', () => {
-    const done = () => {
-      lbl.textContent = 'Copied';
-      setTimeout(() => {
-        lbl.textContent = label;
-      }, 1400);
-    };
-    const txt = getText();
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(txt).then(done).catch(() => {});
+  let reset: ReturnType<typeof setTimeout> | undefined;
+  btn.addEventListener('click', async () => {
+    const root = btn.closest('.pgp-root');
+    if (!root) return;
+    const attempt = {};
+    lastCopy.set(root, attempt);
+    const isCurrent = () => btn.isConnected && lastCopy.get(root) === attempt;
+    clearTimeout(reset);
+    lbl.textContent = label;
+    const text = getText();
+    try {
+      // Start the native write within the originating click or keypress.
+      await navigator.clipboard.writeText(text);
+    } catch {
+      if (isCurrent()) offerManualCopy(btn, text);
+      return;
     }
+    if (!isCurrent()) return;
+    lbl.textContent = 'Copied';
+    reset = setTimeout(() => { lbl.textContent = label; }, 1400);
   });
   return btn;
 }

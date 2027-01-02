@@ -329,8 +329,9 @@ export function diagnosePlan(parsed: ParsedExplain): Diagnostic[] {
       add({
         severity: pct >= 40 ? 'high' : 'med',
         code: 'slow-trigger',
-        title: `Trigger ${t.constraintName ?? t.name} took ${formatMs(t.timeMs)} (${pct.toFixed(0)}%)`,
-        detail: `${formatCompactCount(t.calls)} calls${t.relation ? ` on ${t.relation}` : ''}.` +
+        title: `Trigger ${t.constraintName ?? t.name}${t.relation ? ` on ${t.relation}` : ''} took ${formatMs(t.timeMs)} (${pct.toFixed(0)}%)`,
+        triggerRelation: t.relation ?? parsed.plan.relationName,
+        detail: `${formatCompactCount(t.calls)} calls.` +
           (t.constraintName && ['Delete', 'Update'].includes(parsed.plan.operation ?? parsed.plan.nodeType)
             ? ' For foreign keys on the referenced table, check indexes on the referencing columns.' : ''),
         nodeId: parsed.plan.id,

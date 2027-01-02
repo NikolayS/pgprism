@@ -301,6 +301,7 @@ export function renderInspector(
     ['Sort Key', node.sortKey?.join(', ')],
     ['Presorted Key', node.presortedKey?.join(', ')],
     ['Group Key', node.groupKey?.join(', ')],
+    ['Grouping Sets', node.groupingSets?.join(' · ')],
     ['Function Call', node.functionCall ?? node.tableFunctionCall],
     ['Output', node.output?.join(', ')],
   ].filter((x): x is [string, string] => Boolean(x[1]));

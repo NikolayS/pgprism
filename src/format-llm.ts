@@ -128,6 +128,7 @@ export function formatNodeForLLM(
     ['Conflict Filter', node.conflictFilter],
     ['Sort Key', node.sortKey?.join(', ')],
     ['Group Key', node.groupKey?.join(', ')],
+    ['Grouping Sets', node.groupingSets?.join(' · ')],
   ].filter((x): x is [string, string] => Boolean(x[1]));
 
   if (node.rowsRemovedByFilter) preds.push(['Rows Removed by Filter', `${formatCount(node.rowsRemovedByFilter)} / loop`]);

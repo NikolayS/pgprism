@@ -185,12 +185,15 @@ export function buildDisplayTitle(node: {
   relationName?: string;
   cteName?: string;
   functionName?: string;
+  customPlanProvider?: string;
   schema?: string;
   alias?: string;
 }): string {
   let label = node.nodeType;
   if (label === 'ModifyTable' && node.operation) {
     label = node.operation;
+  } else if (label === 'Custom Scan' && node.customPlanProvider) {
+    label += ` (${node.customPlanProvider})`;
   } else if (label === 'Aggregate') {
     if (node.strategy === 'Sorted') label = 'GroupAggregate';
     else if (node.strategy === 'Hashed') label = 'HashAggregate';
@@ -223,13 +226,13 @@ export function buildDisplayTitle(node: {
     if (node.alias) on = ` on ${quoteIdentifier(node.alias)}`;
   } else if (node.nodeType === 'Function Scan') {
     if (node.functionName) {
-      on = formatScanTarget(node.schema, node.functionName, node.alias);
+      on = formatScanTarget(node.schema, node.functionName, node.alias, true);
     } else if (node.alias) {
       on = ` on ${quoteIdentifier(node.alias)}`;
     }
   } else {
     const targetName = node.relationName ?? node.cteName;
-    on = formatScanTarget(node.schema, targetName, node.alias);
+    on = formatScanTarget(node.schema, targetName, node.alias, true);
   }
 
   return `${prefix}${label}${dir}${using}${on}`;
@@ -379,6 +382,25 @@ function parseJsonNode(o: JsonObj, depth: number, counter: { n: number }): PlanN
     if (raw === undefined) continue;
     const val = kind === 's' ? str(raw) : kind === 'n' ? num(raw) : kind === 'b' ? bool(raw) : strArr(raw);
     if (val !== undefined) nodeRec[prop] = val;
+  }
+
+  // Preserve repeated keys, empty sets and any intermediate sort. Flatten
+  // JSON's batches in EXPLAIN order so TEXT and JSON compare alike.
+  if (Array.isArray(o['Grouping Sets'])) {
+    const lines: string[] = [];
+    for (const set of o['Grouping Sets']) {
+      const sort = strArr(set?.['Sort Key']);
+      if (sort?.length) lines.push(`Sort Key: ${sort.join(', ')}`);
+      for (const label of ['Hash Key', 'Group Key']) {
+        const groups = set?.[label + 's'];
+        if (!Array.isArray(groups)) continue;
+        for (const keys of groups) {
+          const items = strArr(keys);
+          if (items) lines.push(`${label}: ${items.join(', ') || '()'}`);
+        }
+      }
+    }
+    if (lines.length) node.groupingSets = lines;
   }
 
   node.neverExecuted = node.actualLoops === 0;
@@ -643,7 +665,7 @@ function parseNodeHeader(rawTitle: string, node: PlanNode): void {
     return;
   }
 
-  const idxMatch = /^(Index Only Scan|Index Scan)(?: (Backward))? using (\S+) on (.+)$/.exec(t);
+  const idxMatch = /^(Index Only Scan|Index Scan)(?: (Backward))? using ("(?:[^"]|"")*"|[^\s"]+) on (.+)$/.exec(t);
   if (idxMatch) {
     node.nodeType = idxMatch[1]!;
     node.scanDirection = idxMatch[2] ?? 'Forward';
@@ -663,6 +685,14 @@ function parseNodeHeader(rawTitle: string, node: PlanNode): void {
   if (subqMatch) {
     node.nodeType = 'Subquery Scan';
     node.alias = unquote(subqMatch[1]!);
+    return;
+  }
+
+  const custom = /^Custom Scan \((.+?)\)(?: on (.+))?$/.exec(t);
+  if (custom) {
+    node.nodeType = 'Custom Scan';
+    node.customPlanProvider = custom[1];
+    if (custom[2]) assignTarget(custom[2], node);
     return;
   }
 
@@ -724,42 +754,14 @@ function unquote(s: string): string {
 }
 
 function splitTarget(raw: string): { schema?: string; name?: string; alias?: string } {
-  const tokens: string[] = [];
-  let i = 0;
-  const s = raw.trim();
-  while (i < s.length) {
-    while (i < s.length && s[i] === ' ') i++;
-    if (i >= s.length) break;
-    if (s[i] === '"') {
-      let end = i + 1;
-      while (end < s.length) {
-        if (s[end] === '"' && s[end + 1] === '"') end += 2;
-        else if (s[end] === '"') {
-          end++;
-          break;
-        } else end++;
-      }
-      tokens.push(s.slice(i, end));
-      i = end;
-    } else {
-      let end = i;
-      while (end < s.length && s[end] !== ' ') end++;
-      tokens.push(s.slice(i, end));
-      i = end;
-    }
-  }
-  const first = tokens[0] ?? '';
-  const dot = first.indexOf('.');
-  let schema: string | undefined;
-  let name: string | undefined;
-  if (dot > 0 && !first.startsWith('"')) {
-    schema = unquote(first.slice(0, dot));
-    name = unquote(first.slice(dot + 1));
-  } else {
-    name = unquote(first);
-  }
-  const alias = tokens[1] ? unquote(tokens[1]) : name;
-  return { schema, name, alias };
+  // Split at unquoted dots and spaces only. Quoted schema, relation and
+  // alias names may themselves contain dots, spaces and doubled quotes.
+  const tokens = raw.match(/"(?:[^"]|"")*"|[^\s."]+|\./g) ?? [];
+  const qualified = tokens[1] === '.';
+  const schema = qualified ? unquote(tokens[0]!) : undefined;
+  const name = unquote(tokens[qualified ? 2 : 0] ?? '');
+  const alias = tokens[qualified ? 3 : 1];
+  return { schema, name, alias: alias ? unquote(alias) : name };
 }
 
 function assignTarget(raw: string, node: PlanNode): void {
@@ -935,6 +937,17 @@ function parseNodeDetailLine(trimmed: string, node: PlanNode): void {
   if (colon <= 0) return;
   const k = trimmed.slice(0, colon).trim();
   const v = trimmed.slice(colon + 1).trim();
+
+  if (node.nodeType === 'Aggregate' && (k === 'Hash Key' || k === 'Sort Key' ||
+      (k === 'Group Key' && (node.groupKey || node.groupingSets || v === '()')))) {
+    // The second line disambiguates a simple GROUP BY from multiple sets.
+    if (node.groupKey) {
+      node.groupingSets = [`Group Key: ${node.groupKey.join(', ')}`];
+      delete node.groupKey;
+    }
+    (node.groupingSets ??= []).push(`${k}: ${v}`);
+    return;
+  }
 
   const spec = TEXT_DETAIL_MAP.get(k);
   if (spec) {
@@ -1141,7 +1154,8 @@ function parseTextPlan(raw: string): Omit<ParsedExplain, ComputedMetricFields> {
   const rootIndent = rootLine.length - rootLine.trimStart().length;
   const counter = { n: 0 };
   const root = createEmptyNode(`n${counter.n++}`, 0);
-  parseNodeHeader(rootLine.trim(), root);
+  // A pasted subtree can start with a child arrow.
+  parseNodeHeader(rootLine.trim().replace(/^->\s+/, ''), root);
 
   if (root.nodeType === 'Unknown' ||
       (root.totalCost === undefined && root.actualLoops === undefined && !bareOperator(root.displayTitle))) {
@@ -1151,7 +1165,7 @@ function parseTextPlan(raw: string): Omit<ParsedExplain, ComputedMetricFields> {
   interface Frame {
     node: PlanNode;
     nodeIndent: number;
-    pendingSubplan?: string;
+    pendingSubplan?: { name: string; indent: number };
     activeWorker?: { stats: WorkerStats; indent: number; inJit: boolean; jitLines: string[] };
   }
 
@@ -1170,8 +1184,8 @@ function parseTextPlan(raw: string): Omit<ParsedExplain, ComputedMetricFields> {
     // can silently replace the first tree's planning and execution times.
     const execution = trimmed.startsWith('Execution Time:');
     // A partitioned ModifyTable can list indented targets without arrows.
-    const target = root.nodeType === 'ModifyTable' && indent > rootIndent && !inFooter &&
-      /^(?:Foreign )?(?:Insert|Update|Delete|Merge) on /.test(trimmed);
+    const target = !inFooter && /^(?:Foreign )?(?:Insert|Update|Delete|Merge) on /.test(trimmed) &&
+      stack.some(frame => frame.node.nodeType === 'ModifyTable' && indent > frame.nodeIndent);
     const secondRoot = !trimmed.startsWith('->') && (
       costRe.test(trimmed) || actualRe.test(trimmed) || neverExecRe.test(trimmed) ||
       (!target && bareOperator(trimmed)) || /^[\[{]\s*(?:\{|"Plan"|$)/.test(trimmed)
@@ -1200,13 +1214,16 @@ function parseTextPlan(raw: string): Omit<ParsedExplain, ComputedMetricFields> {
       const child = createEmptyNode(`n${counter.n++}`, parentFrame.node.depth + 1);
       parseNodeHeader(arrowMatch[2]!, child);
 
-      if (parentFrame.pendingSubplan) {
-        child.subplanName = parentFrame.pendingSubplan;
-        child.parentRelationship = /^(CTE |InitPlan )/.test(parentFrame.pendingSubplan)
-          ? 'InitPlan'
-          : 'SubPlan';
-        parentFrame.pendingSubplan = undefined;
+      const header = parentFrame.pendingSubplan;
+      // Older unnumbered headers can introduce several siblings. The
+      // ordinary outer/inner inputs resume on dedent.
+      const grouped = header && /^(?:SubPlan|InitPlan)$/.test(header.name);
+      if (header && (!grouped || arrowIndent > header.indent)) {
+        child.subplanName = header.name;
+        child.parentRelationship = /^(CTE |InitPlan\b)/.test(header.name) ? 'InitPlan' : 'SubPlan';
+        if (!grouped) parentFrame.pendingSubplan = undefined;
       } else {
+        parentFrame.pendingSubplan = undefined;
         child.parentRelationship = parentFrame.node.plans.some(p => p.parentRelationship === 'Outer') ? 'Inner' : 'Outer';
       }
 
@@ -1216,13 +1233,13 @@ function parseTextPlan(raw: string): Omit<ParsedExplain, ComputedMetricFields> {
     }
 
     // Check for CTE / InitPlan / SubPlan headers ("SubPlan 2" up to PG 18, "SubPlan expr_1" from PG 19)
-    if (/^(CTE \S+|(?:InitPlan|SubPlan) \w+.*)$/.test(trimmed)) {
+    if (/^(CTE \S+|(?:InitPlan|SubPlan)(?: \w+.*)?)$/.test(trimmed)) {
       while (stack.length > 1 && indent <= stack[stack.length - 1]!.nodeIndent) {
         stack.pop();
       }
       const owner = stack[stack.length - 1]!;
       owner.activeWorker = undefined;
-      owner.pendingSubplan = trimmed;
+      owner.pendingSubplan = { name: trimmed, indent };
       continue;
     }
 

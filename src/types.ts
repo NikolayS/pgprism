@@ -209,6 +209,8 @@ export interface PlanNode {
 
   // Hash / HashAggregate
   groupKey?: string[];
+  /** Ordered Hash Key, Group Key and Sort Key lines for GROUPING SETS. */
+  groupingSets?: string[];
   hashBuckets?: number;
   originalHashBuckets?: number;
   hashBatches?: number;
@@ -383,6 +385,8 @@ export interface Diagnostic {
   nodeId: string;
   nodeTitle: string;
   metric?: string;
+  /** Target relation for a slow-trigger finding, when known. */
+  triggerRelation?: string;
 }
 
 export interface PlanState {

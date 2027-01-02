@@ -175,6 +175,13 @@ function renderNodeLines(
     pushDetail(parts.join('  '));
   }
 
+  if (node.groupingSets) {
+    let sorted = false;
+    for (const line of node.groupingSets) {
+      if (line.startsWith('Sort Key:')) sorted = true;
+      pushDetail(sorted && line.startsWith('Group Key:') ? '  ' + line : line);
+    }
+  }
   if (node.groupKey && node.groupKey.length > 0) {
     pushDetail(`Group Key: ${node.groupKey.join(', ')}`);
   }
@@ -406,7 +413,8 @@ export function parsedToText(parsed: ParsedExplain, options: JsonToTextOptions =
     for (const trig of parsed.triggers) {
       const constraint = trig.constraintName ? ` for constraint ${trig.constraintName}` : '';
       const tm = trig.timeMs !== undefined ? `time=${trig.timeMs.toFixed(3)} ` : '';
-      lines.push(`Trigger ${trig.name}${constraint}: ${tm}calls=${trig.calls}`);
+      const target = trig.relation ? ` on ${trig.relation}` : '';
+      lines.push(`Trigger ${trig.name}${constraint}${target}: ${tm}calls=${trig.calls}`);
     }
     if (parsed.jit) {
       lines.push(...formatJitLines(parsed.jit, ''));

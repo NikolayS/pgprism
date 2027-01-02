@@ -1,3 +1,4 @@
+import { conditionChanges, isRelationScan, matchNodes, subplanLabel } from './node-matching';
 import { analyzePlan } from './diagnostics';
 import type { Diagnostic, PlanAnalysis, PlanNode } from './types';
 import { formatBlocks, formatCount, formatMs } from './units';
@@ -49,6 +50,8 @@ export interface PlanComparison {
   warnings: string[];
   changes: NodeChange[];
   matches: NodeMatch[];
+  /** Duplicate candidates with insufficient evidence for a one-to-one match. */
+  ambiguous: Record<ComparisonSide, PlanNode[]>;
   comparable: boolean;
   structureComparable: boolean;
   persistent: { before: Diagnostic; after: Diagnostic }[];
@@ -64,7 +67,7 @@ function coverage({ parsed: p }: PlanAnalysis) {
 
 // Ordered operators and access paths, independent of counters and predicates.
 function shape(node: PlanNode): unknown[] {
-  return [node.displayTitle, node.subplanName, node.plans.map(shape)];
+  return [node.displayTitle, subplanLabel(node), node.plans.map(shape)];
 }
 
 function sample(input: unknown, side: string): ComparisonSample {
@@ -80,9 +83,7 @@ function sample(input: unknown, side: string): ComparisonSample {
   });
   let qualification: ComparisonSample['qualification'];
   function inspect(n: PlanNode) {
-    // TEXT places the worktable name in relationName. Recursive worktables
-    // and named tuplestores have no schema even with VERBOSE enabled.
-    if (n.relationName && !['WorkTable Scan', 'Named Tuplestore Scan', 'Table Function Scan'].includes(n.nodeType)) {
+    if (isRelationScan(n) || (n.nodeType === 'ModifyTable' && n.relationName)) {
       const current = n.schema ? 'qualified' : 'unqualified';
       qualification = qualification && qualification !== current ? 'mixed' : current;
     }
@@ -97,7 +98,8 @@ function sample(input: unknown, side: string): ComparisonSample {
   const ioTiming = io.length ? !!io[0]!.parsed.plan.ioTimings : undefined;
   const mixedCoverage = plans.some(a => coverage(a) !== coverage(plans[0]!)) ||
     io.some(a => !!a.parsed.plan.ioTimings !== ioTiming);
-  const differentRows = plans.some(a => a.parsed.plan.actualRows !== plans[0]!.parsed.plan.actualRows);
+  const reported = plans.map(a => totalRows(a.parsed.plan)).filter(n => n !== undefined);
+  const differentRows = new Set(reported).size > 1;
   const ms = (a: PlanAnalysis) => a.parsed.executionTimeMs!;
   const timed = plans.every(a => a.parsed.isAnalyze && Number.isFinite(ms(a)));
   if (timed) plans.sort((a, b) => ms(a) - ms(b));
@@ -131,6 +133,10 @@ function visits(n: PlanNode) {
   return n.buffersRecorded ? n.buffers.shared.hit + n.buffers.shared.read : undefined;
 }
 
+function localVisits(n: PlanNode) {
+  return n.buffersRecorded && !n.neverExecuted ? n.buffers.local.hit + n.buffers.local.read : undefined;
+}
+
 function metricList() {
   const rows: ComparisonMetric[] = [];
   function add(label: string, unit: ComparisonMetric['unit'], a?: number, b?: number) {
@@ -141,21 +147,29 @@ function metricList() {
   return { rows, add };
 }
 
+// EXPLAIN reports rounded per-loop averages. A printed zero across
+// repeated executions can hide real work, so a −100% delta is unsafe.
+function observed(n: PlanNode, average?: number) {
+  return !n.neverExecuted && n.actualLoops !== undefined && average !== undefined &&
+    (n.actualLoops === 1 || average !== 0);
+}
+
+function totalRows(n: PlanNode) {
+  if (n.nodeType === 'BitmapAnd' || n.nodeType === 'BitmapOr') return;
+  return observed(n, n.actualRows) ? Math.round(n.totalActualRows) : undefined;
+}
+
+function subtreeTime(n: PlanNode) {
+  return observed(n, n.actualTotalTime) ? n.inclusiveTimeMs : undefined;
+}
+
 function nodeMetrics(a: PlanNode, b: PlanNode) {
   const { rows, add } = metricList();
-  const time = (n: PlanNode) => !n.neverExecuted && n.actualTotalTime !== undefined && n.actualLoops !== undefined
-    ? n.inclusiveTimeMs : undefined;
-  // EXPLAIN reports rounded per-loop averages. A printed zero across
-  // repeated executions can hide real output, so a −100% delta is unsafe.
-  function total(n: PlanNode) {
-    if (n.neverExecuted || n.actualRows === undefined || n.actualLoops === undefined) return;
-    if (n.actualLoops > 1 && n.actualRows === 0) return;
-    return Math.round(n.totalActualRows);
-  }
   const repeated = (a.actualLoops ?? 0) > 1 || (b.actualLoops ?? 0) > 1;
-  add('Subtree time', 'ms', time(a), time(b));
+  add('Subtree time', 'ms', subtreeTime(a), subtreeTime(b));
   add('Shared visits', 'blocks', a.neverExecuted ? undefined : visits(a), b.neverExecuted ? undefined : visits(b));
-  add(repeated ? 'Total rows (approx.)' : 'Total rows', 'rows', total(a), total(b));
+  if (localVisits(a) || localVisits(b)) add('Local visits', 'blocks', localVisits(a), localVisits(b));
+  add(repeated ? 'Total rows (approx.)' : 'Total rows', 'rows', totalRows(a), totalRows(b));
   return rows;
 }
 
@@ -169,123 +183,61 @@ function metrics(before: ComparisonSample, after: ComparisonSample): ComparisonM
     return total ? 100 * n.buffers.shared.hit / total : undefined;
   };
   add('Shared visits (hits + reads)', 'blocks', visits(a), visits(b));
+  if (localVisits(a) || localVisits(b)) add('Local visits (hits + reads)', 'blocks', localVisits(a), localVisits(b));
   add('Shared hit rate', 'percent', hitRate(a), hitRate(b));
   add('Shared reads', 'blocks', a.buffersRecorded ? a.buffers.shared.read : undefined, b.buffersRecorded ? b.buffers.shared.read : undefined);
   for (const key of ['read', 'written'] as const) {
     add(`Temp ${key}`, 'blocks', a.buffersRecorded ? a.buffers.temp[key] : undefined, b.buffersRecorded ? b.buffers.temp[key] : undefined);
   }
-  add('Rows returned', 'rows', a.actualRows, b.actualRows);
+  const repeated = (a.actualLoops ?? 0) > 1 || (b.actualLoops ?? 0) > 1;
+  add(repeated ? 'Total rows (approx.)' : 'Rows returned', 'rows', totalRows(a), totalRows(b));
   add('Estimated cost', 'cost', a.totalCost, b.totalCost);
   return rows;
-}
-
-// Pair identical positions first. If the shape changed, only pair unique
-// candidates. A join reorder should never turn a scan of t into a scan of u.
-function positions(root: PlanNode) {
-  const result = new Map<string, PlanNode>();
-  function visit(n: PlanNode, path: string) {
-    result.set(path, n);
-    n.plans.forEach((c, i) => visit(c, `${path}.${i}`));
-  }
-  visit(root, '0');
-  return result;
-}
-
-// Match a strategy change only for joins of two identifiable base scans.
-// Preserve order for non-inner joins. Never infer a match from estimates.
-function joinInput(n: PlanNode): string | undefined {
-  if (n.relationName && n.nodeType.endsWith('Scan')) return identity(n);
-  if (['Hash', 'Sort', 'Incremental Sort', 'Memoize', 'Materialize', 'Gather', 'Gather Merge'].includes(n.nodeType)
-      && n.plans.length === 1) return joinInput(n.plans[0]!);
-}
-
-function identity(n: PlanNode): string {
-  if (['Nested Loop', 'Hash Join', 'Merge Join'].includes(n.nodeType) && n.plans.length === 2) {
-    const inputs = n.plans.map(joinInput);
-    if (inputs.every(Boolean)) {
-      const type = n.joinType ?? 'Inner';
-      return JSON.stringify(['join', type, type === 'Inner' ? inputs.sort() : inputs, n.subplanName]);
-    }
-  }
-  if (n.relationName && n.nodeType.endsWith('Scan')) {
-    return JSON.stringify([n.schema, n.relationName, n.alias ?? n.relationName, n.subplanName]);
-  }
-  return JSON.stringify([n.displayTitle, n.subplanName]);
-}
-
-const conditionFields = {
-  filter: 'Filter', joinFilter: 'Join Filter', indexCond: 'Index Cond', hashCond: 'Hash Cond',
-  mergeCond: 'Merge Cond', recheckCond: 'Recheck Cond', oneTimeFilter: 'One-Time Filter',
-  tidCond: 'TID Cond', windowDef: 'Window', runCondition: 'Run Condition', conflictFilter: 'Conflict Filter',
-  orderBy: 'Order By', sortKey: 'Sort Key', presortedKey: 'Presorted Key', groupKey: 'Group Key',
-  cacheKey: 'Cache Key', samplingMethod: 'Sampling Method', samplingParameters: 'Sampling Parameters',
-  repeatableSeed: 'Repeatable Seed',
-};
-
-function conditionChanges(a: PlanNode, b: PlanNode): ConditionChange[] {
-  const changes: ConditionChange[] = [];
-  const text = (v?: string | string[]) => Array.isArray(v) ? v.join(', ') : v;
-  for (const key of Object.keys(conditionFields) as (keyof typeof conditionFields)[]) {
-    if (JSON.stringify(a[key]) !== JSON.stringify(b[key])) {
-      changes.push({ label: conditionFields[key], before: text(a[key]), after: text(b[key]) });
-    }
-  }
-  return changes;
-}
-
-function uniquePositions(nodes: Map<string, PlanNode>) {
-  const map = new Map<string, string | null>();
-  for (const [path, n] of nodes) {
-    const key = identity(n);
-    map.set(key, map.has(key) ? null : path);
-  }
-  return map;
 }
 
 function diff(a: PlanAnalysis, b: PlanAnalysis, comparable: boolean) {
   const changes: NodeChange[] = [];
   const matches: NodeMatch[] = [];
   const matched = new Map<string, string>();
-  const left = positions(a.parsed.plan);
-  const right = positions(b.parsed.plan);
-  const leftUnique = uniquePositions(left);
-  const rightUnique = uniquePositions(right);
-  for (const [path, before] of left) {
-    const key = identity(before);
-    let target = path;
-    const atPath = right.get(path);
-    if (!atPath || identity(atPath) !== key) {
-      const unique = leftUnique.get(key) && rightUnique.get(key);
-      if (!unique) {
-        changes.push({ before, reason: 'removed' });
-        continue;
-      }
-      target = unique;
-    }
-    const after = right.get(target)!;
-    right.delete(target);
+  const { pairs, removed, added, ambiguous } = matchNodes(a.parsed.plan, b.parsed.plan);
+  for (const { before, after, moved } of pairs) {
     matched.set(before.id, after.id);
     matches.push({ before, after, metrics: nodeMetrics(before, after) });
     const conditions = conditionChanges(before, after);
-    if (before.displayTitle !== after.displayTitle) changes.push({ before, after, reason: 'access', conditions });
+    // Matched scans already agree on the physical table. Compare the
+    // access method independently of identifier quoting and alias numbering.
+    const accessChanged = isRelationScan(before)
+      ? before.nodeType !== after.nodeType || before.indexName !== after.indexName ||
+        (before.scanDirection ?? 'Forward') !== (after.scanDirection ?? 'Forward') ||
+        before.customPlanProvider !== after.customPlanProvider ||
+        before.parallelAware !== after.parallelAware || before.asyncCapable !== after.asyncCapable
+      : before.displayTitle !== after.displayTitle;
+    if (accessChanged) changes.push({ before, after, reason: 'access', conditions });
     else if (conditions.length) changes.push({ before, after, reason: 'conditions', conditions });
-    else if (path !== target) changes.push({ before, after, reason: 'moved' });
+    else if (moved) changes.push({ before, after, reason: 'moved' });
   }
-  for (const after of right.values()) changes.push({ after, reason: 'added' });
+  for (const before of removed) changes.push({ before, reason: 'removed' });
+  for (const after of added) changes.push({ after, reason: 'added' });
   // Missing instrumentation must never look like a fixed issue.
   const persistent: PlanComparison['persistent'] = [];
   if (!comparable) {
-    return { changes, matches, persistent, resolved: [], introduced: [] };
+    return { changes, matches, ambiguous, persistent, resolved: [], introduced: [] };
   }
-  const introduced = [...b.diagnostics];
+  const skipBefore = new Set(ambiguous.before.map(n => n.id));
+  const skipAfter = new Set(ambiguous.after.map(n => n.id));
+  // For statement findings the root is only a UI link. It may be
+  // ambiguous or change when a wrapper is pruned.
+  const statement = (d: Diagnostic) => d.code === 'no-buffers' || d.code === 'jit-overhead' || d.code === 'slow-trigger';
+  const introduced = b.diagnostics.filter(d => statement(d) || !skipAfter.has(d.nodeId));
   const resolved = a.diagnostics.filter(d => {
-    const i = introduced.findIndex(e => e.nodeId === matched.get(d.nodeId) && e.code === d.code &&
-      (d.code !== 'slow-trigger' || d.metric === e.metric));
+    if (!statement(d) && skipBefore.has(d.nodeId)) return false;
+    const i = introduced.findIndex(e => (statement(d) || e.nodeId === matched.get(d.nodeId)) && e.code === d.code &&
+      (d.code !== 'slow-trigger' || (d.metric === e.metric && d.triggerRelation === e.triggerRelation)));
     if (i < 0) return true;
     persistent.push({ before: d, after: introduced.splice(i, 1)[0]! });
     return false;
   });
-  return { changes, matches, persistent, resolved, introduced };
+  return { changes, matches, ambiguous, persistent, resolved, introduced };
 }
 
 export function comparePlans(beforeInput: unknown, afterInput: unknown): PlanComparison {
@@ -299,14 +251,14 @@ export function comparePlans(beforeInput: unknown, afterInput: unknown): PlanCom
       warnings.push(`${side} has ${s.shapeCount} plan shapes. The displayed shape occurred in ${s.representativeShapeCount} of ${s.count} runs.`);
     }
   }
+  const rows = metrics(before, after);
+  const returned = rows.find(m => m.unit === 'rows');
   if (before.differentRows || after.differentRows ||
-      first.parsed.plan.actualRows !== undefined && second.parsed.plan.actualRows !== undefined &&
-      first.parsed.plan.actualRows !== second.parsed.plan.actualRows) {
+      returned?.before !== undefined && returned.after !== undefined && returned.before !== returned.after) {
     warnings.push('Row counts differ. Check that the queries return the intended results.');
   }
-  const rows = metrics(before, after);
   const hits = rows.find(m => m.unit === 'percent');
-  if (hits?.before !== undefined && hits.after !== undefined && Math.abs(hits.before - hits.after) >= 20) {
+  if (hits?.before !== undefined && hits.after !== undefined && Math.abs(hits.before - hits.after) >= 20 - 100 * Number.EPSILON) {
     warnings.push('Shared hit rates differ by at least 20 percentage points. Cache state may affect timings.');
   }
   const structureComparable = before.qualification !== 'mixed' && after.qualification !== 'mixed' &&
@@ -339,7 +291,12 @@ export function comparePlans(beforeInput: unknown, afterInput: unknown): PlanCom
     summary = `Every after measurement was ${timing} than every before measurement.`;
   }
   const differences = structureComparable ? diff(first, second, comparable)
-    : { changes: [], matches: [], persistent: [], resolved: [], introduced: [] };
+    : { changes: [], matches: [], ambiguous: { before: [], after: [] }, persistent: [], resolved: [], introduced: [] };
+  const { ambiguous } = differences;
+  if (ambiguous.before.length || ambiguous.after.length) {
+    warnings.push(`Ambiguous matches (${ambiguous.before.length} before, ${ambiguous.after.length} after). ` +
+      'Unpaired nodes are excluded from node performance and finding changes.');
+  }
   return { before, after, timing, summary, warnings, metrics: rows, comparable, structureComparable, ...differences };
 }
 
@@ -382,7 +339,12 @@ export function formatComparisonForLLM(c: PlanComparison): string {
   const label = (n?: PlanNode) => n ? `${n.id} ${n.displayTitle}` : '—';
   if (c.structureComparable) out.push('', '## Plan changes');
   for (const x of c.changes) out.push(`- ${x.reason}: ${label(x.before)} → ${label(x.after)}`);
-  if (c.structureComparable && !c.changes.length) out.push('No structural changes detected.');
+  for (const side of ['before', 'after'] as const) {
+    for (const node of c.ambiguous[side]) out.push(`- Unpaired ${side}: ${label(node)}`);
+  }
+  if (c.structureComparable && !c.changes.length && !c.ambiguous.before.length && !c.ambiguous.after.length) {
+    out.push('No structural changes detected.');
+  }
   for (const { before, after } of c.persistent) {
     out.push(`- Still present: ${before.title} (${before.nodeTitle}) → ${after.title} (${after.nodeTitle})`);
   }

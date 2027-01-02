@@ -245,6 +245,32 @@ try {
     },
   ];
 
+  const writable = format => runSql(`
+    BEGIN;
+    SET LOCAL search_path TO ${SCHEMA};
+    EXPLAIN (ANALYZE, VERBOSE, BUFFERS, FORMAT ${format})
+    WITH d AS (DELETE FROM metrics_part WHERE bucket < 20 RETURNING id)
+    SELECT count(*) FROM d;
+    ROLLBACK;
+  `);
+  const deleted = comparePlans(writable('TEXT'), writable('JSON'));
+  assert.deepEqual(deleted.changes, []);
+  assert.ok(deleted.matches.some(m => m.before.nodeType === 'ModifyTable'));
+  console.log('  PASS partition targets under a writable CTE across TEXT and JSON');
+
+  const cube = format => runSql(`
+    SET search_path TO ${SCHEMA};
+    SET max_parallel_workers_per_gather = 0;
+    SET enable_hashagg = off;
+    EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT ${format})
+    SELECT count(*) FROM events GROUP BY CUBE (created_day, acct_id);
+  `);
+  const cubeText = cube('TEXT');
+  const cubeJson = cube('JSON');
+  assert.equal(analyzePlan(cubeJson).parsed.plan.groupingSets.length, 5);
+  assert.deepEqual(comparePlans(cubeText, cubeJson).changes, []);
+  console.log('  PASS grouping sets and additional sort keys across TEXT and JSON');
+
   for (const format of ['JSON', 'TEXT']) {
     const explain = (sql, costs = 'on') => runSql(`
       SET search_path TO ${SCHEMA};
@@ -258,6 +284,27 @@ try {
     assert.ok(analyzePlan(on).diagnostics.some(d => d.code === 'row-misestimate'));
     assert.equal(comparePlans(on, off).comparable, false);
     assert.equal(comparePlans(off, on).comparable, false);
+
+    const branches = (x, y) => explain(`
+      SELECT sum(created_day) FROM events e WHERE created_day + 0 = ${x}
+      UNION ALL
+      SELECT sum(created_day) FROM events e WHERE created_day + 0 = ${y}
+    `);
+    const original = branches(1, 23);
+    const reversed = comparePlans(original, branches(23, 1));
+    assert.equal(comparePlans(original, original).matches.length, 5);
+    assert.deepEqual(reversed.matches.map(m => m.before.nodeType), ['Append']);
+    assert.equal(reversed.ambiguous.before.length, 4);
+    assert.equal(reversed.ambiguous.after.length, 4);
+    assert.deepEqual([reversed.resolved, reversed.introduced], [[], []]);
+    const partitions = lower => explain(`SELECT id FROM metrics_part m WHERE bucket >= ${lower} AND bucket < 20`);
+    const pruned = comparePlans(partitions(0), partitions(10));
+    assert.ok(pruned.matches.some(m => m.before.relationName === 'metrics_p2' && m.after.relationName === 'metrics_p2'));
+    assert.ok(!pruned.matches.some(m => m.before.relationName === 'metrics_p1'));
+    const byDay = explain('SELECT id FROM events ORDER BY created_day LIMIT 10');
+    const byTier = explain('SELECT id FROM accounts ORDER BY tier LIMIT 10');
+    assert.equal(comparePlans(byDay, byTier).matches.length, 0);
+    console.log(`  PASS repeated UNION aliases, partition pruning and unrelated Sort inputs (${format})`);
 
     const recursive = runSql(`
       SET search_path TO ${SCHEMA};
