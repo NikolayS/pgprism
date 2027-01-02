@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { analyzePlan, jsonToText, parsePlan } from '../dist/pgprism.js';
+import { analyzePlan, comparePlans, jsonToText, parsePlan } from '../dist/pgprism.js';
 import { jsonToText as standaloneJsonToText } from '../dist/json-to-text.js';
 
 const PSQL_BIN = process.env.PSQL_BIN || 'psql';
@@ -158,6 +158,13 @@ try {
       : 'ANALYZE, BUFFERS, SETTINGS, VERBOSE, WAL';
 
   const cases = [
+    ...[0, 15000].map(offset => ({
+      name: `pagination_${offset}`,
+      preamble: 'SET LOCAL enable_seqscan = off;',
+      sql: `SELECT id FROM events ORDER BY id OFFSET ${offset} LIMIT 10`,
+      expectNodes: ['Limit'],
+      offset,
+    })),
     {
       name: 'hash_join_parallel_agg',
       preamble: "SET max_parallel_workers_per_gather = 2; SET min_parallel_table_scan_size = 0; SET min_parallel_index_scan_size = 0; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0;",
@@ -238,6 +245,105 @@ try {
     },
   ];
 
+  const writable = format => runSql(`
+    BEGIN;
+    SET LOCAL search_path TO ${SCHEMA};
+    EXPLAIN (ANALYZE, VERBOSE, BUFFERS, FORMAT ${format})
+    WITH d AS (DELETE FROM metrics_part WHERE bucket < 20 RETURNING id)
+    SELECT count(*) FROM d;
+    ROLLBACK;
+  `);
+  const deleted = comparePlans(writable('TEXT'), writable('JSON'));
+  assert.deepEqual(deleted.changes, []);
+  assert.ok(deleted.matches.some(m => m.before.nodeType === 'ModifyTable'));
+  console.log('  PASS partition targets under a writable CTE across TEXT and JSON');
+
+  const cube = format => runSql(`
+    SET search_path TO ${SCHEMA};
+    SET max_parallel_workers_per_gather = 0;
+    SET enable_hashagg = off;
+    EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT ${format})
+    SELECT count(*) FROM events GROUP BY CUBE (created_day, acct_id);
+  `);
+  const cubeText = cube('TEXT');
+  const cubeJson = cube('JSON');
+  assert.equal(analyzePlan(cubeJson).parsed.plan.groupingSets.length, 5);
+  assert.deepEqual(comparePlans(cubeText, cubeJson).changes, []);
+  console.log('  PASS grouping sets and additional sort keys across TEXT and JSON');
+
+  for (const format of ['JSON', 'TEXT']) {
+    const explain = (sql, costs = 'on') => runSql(`
+      SET search_path TO ${SCHEMA};
+      SET max_parallel_workers_per_gather = 0;
+      SET work_mem = '64kB';
+      EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, COSTS ${costs}, FORMAT ${format}) ${sql};
+    `);
+    const sql = 'SELECT id FROM events WHERE id + 0 = 100';
+    const on = explain(sql);
+    const off = explain(sql, 'off');
+    assert.ok(analyzePlan(on).diagnostics.some(d => d.code === 'row-misestimate'));
+    assert.equal(comparePlans(on, off).comparable, false);
+    assert.equal(comparePlans(off, on).comparable, false);
+
+    const branches = (x, y) => explain(`
+      SELECT sum(created_day) FROM events e WHERE created_day + 0 = ${x}
+      UNION ALL
+      SELECT sum(created_day) FROM events e WHERE created_day + 0 = ${y}
+    `);
+    const original = branches(1, 23);
+    const reversed = comparePlans(original, branches(23, 1));
+    assert.equal(comparePlans(original, original).matches.length, 5);
+    assert.deepEqual(reversed.matches.map(m => m.before.nodeType), ['Append']);
+    assert.equal(reversed.ambiguous.before.length, 4);
+    assert.equal(reversed.ambiguous.after.length, 4);
+    assert.deepEqual([reversed.resolved, reversed.introduced], [[], []]);
+    const partitions = lower => explain(`SELECT id FROM metrics_part m WHERE bucket >= ${lower} AND bucket < 20`);
+    const pruned = comparePlans(partitions(0), partitions(10));
+    assert.ok(pruned.matches.some(m => m.before.relationName === 'metrics_p2' && m.after.relationName === 'metrics_p2'));
+    assert.ok(!pruned.matches.some(m => m.before.relationName === 'metrics_p1'));
+    const byDay = explain('SELECT id FROM events ORDER BY created_day LIMIT 10');
+    const byTier = explain('SELECT id FROM accounts ORDER BY tier LIMIT 10');
+    assert.equal(comparePlans(byDay, byTier).matches.length, 0);
+    console.log(`  PASS repeated UNION aliases, partition pruning and unrelated Sort inputs (${format})`);
+
+    const recursive = runSql(`
+      SET search_path TO ${SCHEMA};
+      EXPLAIN (ANALYZE, VERBOSE, FORMAT ${format})
+      WITH RECURSIVE r(id) AS (
+        SELECT id FROM events WHERE id = 1
+        UNION ALL SELECT id + 1 FROM r WHERE id < 3
+      ) SELECT * FROM r;
+    `);
+    assert.match(recursive, /WorkTable Scan/);
+    assert.equal(comparePlans(recursive, recursive).comparable, true, `${format} recursive self-comparison`);
+    const exists = analyzePlan(explain('SELECT EXISTS (SELECT 1 FROM events)'));
+    assert.ok(!exists.diagnostics.some(d => d.code === 'row-misestimate'), `${format} EXISTS`);
+    const hashed = explain(`SELECT * FROM events WHERE id < 11 AND id NOT IN
+      (SELECT nullif(id, 0) FROM events WHERE id + 0 = 42)`);
+    assert.match(hashed, /hashed SubPlan/);
+    assert.ok(analyzePlan(hashed).diagnostics.some(d => d.code === 'row-misestimate'), `${format} hash input`);
+    console.log(`  PASS recursive self-comparison, EXISTS and hashed SubPlan (${format})`);
+    const lazy = analyzePlan(explain('WITH r AS MATERIALIZED (SELECT * FROM events) SELECT * FROM r LIMIT 1'));
+    assert.ok(!lazy.diagnostics.some(d => d.code === 'row-misestimate'), `${format} lazy CTE`);
+    const window = analyzePlan(explain(`SELECT * FROM (
+      SELECT id, row_number() OVER (ORDER BY id) AS rn FROM events
+    ) ranked WHERE rn <= 5`));
+    assert.ok(!window.diagnostics.some(d => d.nodeTitle.includes('Index') && d.code === 'row-misestimate'));
+    const root = parsePlan(explain(`WITH "stage one" AS MATERIALIZED (SELECT * FROM events)
+      SELECT count(*) FROM (SELECT * FROM "stage one" LIMIT 10000) a UNION ALL SELECT count(*) FROM "stage one"`)).plan;
+    const nodes = [];
+    function visit(n) { nodes.push(n); n.plans.forEach(visit); }
+    visit(root);
+    assert.equal(nodes.filter(n => n.nodeType === 'CTE Scan').length, 2);
+    for (const group of ['shared', 'temp']) {
+      for (const key of Object.keys(root.buffers[group])) {
+        assert.equal(nodes.reduce((s, n) => s + n.exclusiveBuffers[group][key], 0), root.buffers[group][key],
+          `${format} CTE accounting for ${group}.${key}`);
+      }
+    }
+    console.log(`  PASS mixed cost coverage, window cutoff, lazy and split CTE readers (${format})`);
+  }
+
   for (const tc of cases) {
     // Run inside rolled-back transaction so DML/settings don't leak across cases
     const runPair = (format, opts) => {
@@ -317,6 +423,12 @@ try {
     const aJson = analyzePlan(actJson);
     const aText = analyzePlan(actText);
     assert.ok(aJson.byNodeType.length > 0 && aText.byNodeType.length > 0);
+    if (tc.offset !== undefined) {
+      for (const a of [aJson, aText]) {
+        assert.equal(a.diagnostics.some(d => d.code === 'row-misestimate'), false);
+        assert.equal(a.diagnostics.some(d => d.code === 'deep-offset'), tc.offset > 0);
+      }
+    }
     if (tc.name === 'disk_sort_hash_spill') {
       assert.ok(aJson.diagnostics.some((d) => d.code === 'disk-spill'), `${tc.name}: expected disk-spill diagnostic`);
     }

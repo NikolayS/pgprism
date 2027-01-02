@@ -4,20 +4,63 @@ import { formatBlocks, formatCompactCount, formatFactor, formatKbAsIec, formatMs
 
 const SEV_WEIGHT = { high: 0, med: 1, low: 2 };
 
+function errorFactor(n: PlanNode) {
+  return n.rowEstimateLowerBound ?? (n.rowEstimateNote ? 0 : n.rowEstimateFactor);
+}
+
+function significantError(n: PlanNode): boolean {
+  return !n.neverExecuted && errorFactor(n) >= 10 &&
+    (n.totalActualRows >= 100 || n.totalPlanRows >= 100 || n.pctExclusiveTime >= 2);
+}
+
+// Compare against the last reported error in each chain. Several modest
+// increases can compound into a large new discrepancy at a later join.
+function rowErrors(root: PlanNode) {
+  const report = new Set<PlanNode>();
+  function visit(n: PlanNode): number {
+    let inherited = 0;
+    for (const child of n.plans) {
+      const factor = visit(child);
+      if (!child.subplanName && child.rowEstimateDirection === n.rowEstimateDirection) {
+        inherited = Math.max(inherited, factor);
+      }
+    }
+    if (!significantError(n)) return 0;
+    const factor = errorFactor(n);
+    if (inherited === factor || inherited * 10 > factor) return inherited;
+    report.add(n);
+    return factor;
+  }
+  visit(root);
+  return report;
+}
+
 export function diagnosePlan(parsed: ParsedExplain): Diagnostic[] {
   const out: Diagnostic[] = [];
+  const estimates = rowErrors(parsed.plan);
   let seq = 0;
-  const add = (d: Omit<Diagnostic, 'id'>) => out.push({ id: `diag-${seq++}`, ...d });
+  const impact = new Map<string, number>();
+  const add = (d: Omit<Diagnostic, 'id'>, weight = impact.get(d.nodeId) ?? 0) => {
+    const id = `diag-${seq++}`;
+    impact.set(id, weight);
+    out.push({ id, ...d });
+  };
 
+  // TEXT can omit the target on a single-table trigger, even when the
+  // write sits inside a CTE and the root is an aggregate.
+  const writeTargets = new Set<string>();
   const walk = (node: PlanNode) => {
+    if (node.nodeType === 'ModifyTable' && node.relationName) writeTargets.add(node.relationName);
     const share = node.pctExclusiveTime;
+    const blockShare = 100 * node.exclusiveBufferBlocks / Math.max(1, parsed.effectiveTotalBufferBlocks);
+    impact.set(node.id, Math.max(share, blockShare));
 
     // 1. Disabled planner node (PG 18+)
     if (node.disabled) {
       add({
         severity: 'high',
         code: 'disabled-node',
-        title: 'Planner disabled node executed',
+        title: parsed.isAnalyze && !node.neverExecuted ? 'Planner disabled node executed' : 'Disabled node in plan',
         detail: `${node.nodeType} has Disabled = true (likely enable_* = off or no legal alternative).`,
         nodeId: node.id,
         nodeTitle: node.displayTitle,
@@ -26,24 +69,23 @@ export function diagnosePlan(parsed: ParsedExplain): Diagnostic[] {
     }
 
     // 2. Row estimation mismatch (>= 10x on meaningful nodes)
-    if (
-      parsed.isAnalyze &&
-      !node.neverExecuted &&
-      node.rowEstimateFactor >= 10 &&
-      (node.totalActualRows >= 100 || node.totalPlanRows >= 100 || share >= 2)
-    ) {
+    if (parsed.isAnalyze && estimates.has(node)) {
       const dir = node.rowEstimateDirection === 'under' ? 'underestimated' : 'overestimated';
-      const isZero = !Number.isFinite(node.rowEstimateFactor);
+      const factor = errorFactor(node);
+      const rounded = node.rowEstimateLowerBound !== undefined;
+      const isZero = !Number.isFinite(factor);
       const metricLbl = isZero
-        ? `${formatCompactCount(node.totalPlanRows)} vs 0`
-        : formatFactor(node.rowEstimateFactor);
+        ? `${formatCompactCount(node.totalPlanRows)} vs ${formatCompactCount(node.totalActualRows)}`
+        : (rounded ? '≥' : '') + formatFactor(factor);
       add({
-        severity: node.rowEstimateFactor >= 100 && (share >= 5 || node.totalActualRows >= 1000) ? 'high' : 'med',
+        severity: factor >= 100 && (share >= 5 || node.totalActualRows >= 1000) ? 'high' : 'med',
         code: 'row-misestimate',
         title: isZero
           ? `Estimated ${formatCompactCount(node.totalPlanRows)} rows, returned ${formatCompactCount(node.totalActualRows)}`
-          : `Row estimate ${dir} by ${formatFactor(node.rowEstimateFactor)}`,
-        detail: `Expected ${formatCompactCount(node.totalPlanRows)} rows total, got ${formatCompactCount(node.totalActualRows)}.`,
+          : `Row estimate ${dir} by ${rounded ? 'at least ' : ''}${formatFactor(factor)}`,
+        detail: rounded
+          ? `Expected ${formatCompactCount(node.planRows!)} rows per loop. A reported average of zero can hide up to 0.5 rows per loop.`
+          : `Expected ${formatCompactCount(node.totalPlanRows)} rows total, got ${formatCompactCount(node.totalActualRows)}.`,
         nodeId: node.id,
         nodeTitle: node.displayTitle,
         metric: metricLbl,
@@ -91,25 +133,73 @@ export function diagnosePlan(parsed: ParsedExplain): Diagnostic[] {
       });
     }
 
-    // 5. High filter / join-filter / recheck discard ratio
-    const removed =
-      (node.rowsRemovedByFilter ?? 0) +
-      (node.rowsRemovedByJoinFilter ?? 0) +
-      (node.rowsRemovedByIndexRecheck ?? 0);
+    // A join rejects candidate pairs, while a scan filters tuples. Combining
+    // the two counts can hide the actual source of the work.
     const loops = Math.max(node.actualLoops ?? 1, 1);
-    const totalRemoved = removed * loops;
-    const totalSeen = node.totalActualRows + totalRemoved;
-    if (totalRemoved >= 1000 && totalSeen > 0 && totalRemoved / totalSeen >= 0.8) {
-      const discardPct = ((totalRemoved / totalSeen) * 100).toFixed(1);
+    const joinRemoved = (node.rowsRemovedByJoinFilter ?? 0) * loops;
+    const removed = ((node.rowsRemovedByFilter ?? 0) + (node.rowsRemovedByIndexRecheck ?? 0)) * loops;
+    const seen = node.totalActualRows + removed;
+    if (removed >= 1000 && removed / seen >= 0.8) {
+      const pct = ((removed / seen) * 100).toFixed(1);
+      const wildcard = node.nodeType.endsWith('Scan') && (node.rowsRemovedByFilter ?? 0) > 0 &&
+        /(?:^|[\s(])(?:~~\*?|I?LIKE)\s+'[%_]/i.test(node.filter ?? '');
       add({
-        severity: share >= 15 || totalRemoved >= 50000 ? 'high' : 'med',
+        severity: share >= 15 || removed >= 50000 ? 'high' : 'med',
         code: 'filter-discard',
-        title: `${discardPct}% rows discarded by filter`,
-        detail: `Removed ${formatCompactCount(totalRemoved)} of ${formatCompactCount(totalSeen)} rows after reading them.`,
+        title: `${pct}% rows discarded by filter`,
+        detail: `Removed ${formatCompactCount(removed)} of ${formatCompactCount(seen)} rows after reading them.` +
+          (wildcard ? ' For leading wildcards, check whether a pg_trgm index could help.' : ''),
         nodeId: node.id,
         nodeTitle: node.displayTitle,
-        metric: `${discardPct}% dropped`,
+        metric: `${pct}% dropped`,
       });
+    }
+    if (joinRemoved >= 1000 && joinRemoved >= 4 * seen) {
+      add({
+        severity: share >= 15 || joinRemoved >= 50000 ? 'high' : 'med',
+        code: 'join-filter-discard',
+        title: `Join filter rejected ${formatCompactCount(joinRemoved)} candidate pairs`,
+        detail: 'Check whether the join condition can narrow the candidates earlier.' +
+          (node.joinFilter ? ` Join filter: ${node.joinFilter}` : ''),
+        nodeId: node.id,
+        nodeTitle: node.displayTitle,
+      });
+    }
+
+    const inputs = node.plans.filter(c => !c.subplanName);
+    if (parsed.isAnalyze && node.nodeType === 'Limit' && inputs.length === 1 && node.actualRows !== undefined) {
+      const read = inputs[0]!.totalActualRows;
+      if (read >= 10000 && read >= 10 * node.totalActualRows) {
+        add({
+          severity: 'med',
+          code: 'deep-offset',
+          title: `Limit skipped about ${formatCompactCount(read - node.totalActualRows)} rows`,
+          detail: `Consumed ${formatCompactCount(read)} rows to return ${formatCompactCount(node.totalActualRows)}. For deep OFFSET pagination, try keyset pagination with a unique ordering.`,
+          nodeId: node.id,
+          nodeTitle: node.displayTitle,
+        }, node.pctExecutionTime);
+      }
+    }
+
+    if (!parsed.isAnalyze && node.exclusiveCost >= 0.25 * parsed.effectiveTotalCost && node.exclusiveCost > 0) {
+      const outerRows = inputs[0]?.planRows ?? 0;
+      const expressions = [node.filter, node.joinFilter, node.indexCond, ...(node.output ?? [])].join(' ');
+      for (const c of node.plans) {
+        const inner = node.nodeType === 'Nested Loop' && c === inputs[1] && outerRows >= 1000;
+        const sub = c.parentRelationship === 'SubPlan' && c.subplanName &&
+          Array.from(expressions.matchAll(/\b(hashed\s+)?(SubPlan\s+\w+)\b/g))
+            .some(m => !m[1] && m[2] === c.subplanName);
+        if (!inner && !sub) continue;
+        add({
+          severity: 'med',
+          code: 'estimated-repeats',
+          title: `Estimated: possible repeated ${inner ? 'inner probes' : 'subplan execution'}`,
+          detail: (inner ? `The outer side estimates ${formatCompactCount(outerRows)} rows. ` : '') +
+            'Check actual loops and buffer visits with EXPLAIN ANALYZE when safe. Caching can reduce repeated work.',
+          nodeId: c.id,
+          nodeTitle: c.displayTitle,
+        }, 100 * node.exclusiveCost / parsed.effectiveTotalCost);
+      }
     }
 
     // 6. Heap fetches on Index Only Scan
@@ -181,12 +271,18 @@ export function diagnosePlan(parsed: ParsedExplain): Diagnostic[] {
     }
 
     // 10. High loop multiplier
-    if (loops >= 1000 && share >= 15) {
+    const visits = node.exclusiveBuffers.shared.hit + node.exclusiveBuffers.shared.read;
+    const root = parsed.plan.buffers.shared;
+    const visitShare = 100 * visits / Math.max(1, root.hit + root.read);
+    if (loops >= 1000 && (share >= 15 || (visits >= 1000 && visitShare >= 15))) {
+      const byTime = share >= 15;
+      const weight = byTime ? `${share.toFixed(1)}% self time` : `${visitShare.toFixed(1)}% of shared visits`;
       add({
         severity: 'med',
         code: 'high-loops',
-        title: `Executed ${formatCompactCount(loops)} loops (${share.toFixed(1)}% self time)`,
-        detail: `Node ran ${formatCompactCount(loops)} times at ${formatMs(node.actualTotalTime)}/loop.`,
+        title: `Executed ${formatCompactCount(loops)} loops (${weight})`,
+        detail: byTime ? `Node ran ${formatCompactCount(loops)} times at ${formatMs(node.actualTotalTime)}/loop.`
+          : `${formatCompactCount(visits)} shared buffer visits. Check repeated probes even when per-loop timing is missing or rounded.`,
         nodeId: node.id,
         nodeTitle: node.displayTitle,
         metric: `${formatCompactCount(loops)} loops`,
@@ -208,7 +304,7 @@ export function diagnosePlan(parsed: ParsedExplain): Diagnostic[] {
       nodeId: parsed.plan.id,
       nodeTitle: parsed.plan.displayTitle,
       metric: 'Missing BUFFERS',
-    });
+    }, 0);
   }
 
   // Plan-level JIT overhead check
@@ -224,11 +320,33 @@ export function diagnosePlan(parsed: ParsedExplain): Diagnostic[] {
         nodeId: parsed.plan.id,
         nodeTitle: parsed.plan.displayTitle,
         metric: `${jitPct.toFixed(0)}% JIT`,
-      });
+      }, jitPct);
     }
   }
 
-  out.sort((a, b) => SEV_WEIGHT[a.severity] - SEV_WEIGHT[b.severity]);
+  // BEFORE triggers can already be included in a node. Never add these times to the plan total.
+  if (parsed.executionTimeMs && parsed.executionTimeMs > 0) {
+    for (const t of parsed.triggers) {
+      if (!t.timeMs) continue;
+      const pct = 100 * t.timeMs / parsed.executionTimeMs;
+      if (pct < 10) continue;
+      add({
+        severity: pct >= 40 ? 'high' : 'med',
+        code: 'slow-trigger',
+        title: `Trigger ${t.constraintName ?? t.name}${t.relation ? ` on ${t.relation}` : ''} took ${formatMs(t.timeMs)} (${pct.toFixed(0)}%)`,
+        triggerRelation: t.relation ?? (writeTargets.size === 1 ? writeTargets.values().next().value : undefined),
+        detail: `${formatCompactCount(t.calls)} calls.` +
+          (t.constraintName && ['Delete', 'Update'].includes(parsed.plan.operation ?? parsed.plan.nodeType)
+            ? ' For foreign keys on the referenced table, check indexes on the referencing columns.' : ''),
+        nodeId: parsed.plan.id,
+        nodeTitle: parsed.plan.displayTitle,
+        metric: t.constraintName ?? t.name,
+      }, pct);
+    }
+  }
+
+  out.sort((a, b) => SEV_WEIGHT[a.severity] - SEV_WEIGHT[b.severity] ||
+    impact.get(b.id)! - impact.get(a.id)!);
   return out;
 }
 

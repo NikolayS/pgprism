@@ -1,6 +1,7 @@
-import { diagnosePlan } from '../diagnostics';
+import { comparePlans, type ComparisonSide } from '../compare';
+import { analyzePlan } from '../diagnostics';
+import { renderComparisonPanel } from './view-comparison';
 import { formatForLLM } from '../format-llm';
-import { parsePlan } from '../parser';
 import { PGPRISM_CSS } from '../styles';
 import type {
   MetricMode,
@@ -691,8 +692,10 @@ export function renderPlan(
     mountStyles(mountPoint instanceof ShadowRoot ? mountPoint : document, options.styleNonce);
   }
 
-  let parsed = parsePlan(planInput);
-  let diagnostics = diagnosePlan(parsed);
+  let comparison = options.compareWith === undefined ? undefined : comparePlans(options.compareWith, planInput);
+  let side: ComparisonSide = 'after';
+  let panel: ReturnType<typeof renderComparisonPanel> | undefined;
+  let { parsed, diagnostics } = comparison?.after.representative ?? analyzePlan(planInput);
   let currentOpts: RenderOptions = { ...options };
 
   let theme: 'dark' | 'light' = resolveInitialTheme(container, options.theme);
@@ -754,8 +757,11 @@ export function renderPlan(
     schemeMedia.addEventListener?.('change', syncAutoTheme);
   }
 
+  const getState = (): PlanState => ({
+    view, metric, selectedNodeId: selectedId, ...(comparison ? { comparisonSide: side } : {}),
+  });
   const emitState = () => {
-    const state: PlanState = { view, metric, selectedNodeId: selectedId };
+    const state = getState();
     currentOpts.onStateChange?.(state);
     if (typeof CustomEvent !== 'undefined' && typeof container.dispatchEvent === 'function') {
       container.dispatchEvent(
@@ -882,6 +888,28 @@ export function renderPlan(
     }
   };
 
+  const switchPlan = (next: ComparisonSide, id?: string) => {
+    if (!comparison) return;
+    side = next;
+    ({ parsed, diagnostics } = comparison[side].representative);
+    metric = resolveMetric(parsed, currentOpts.metric);
+    collapsed.clear();
+    search = '';
+    hotOnly = hideUnused = false;
+    if (id) jumpToNode(id);
+    else selectNode(null);
+    const focus = id ? rootEl.querySelector<HTMLElement>(`[data-node-id="${id}"]`) : null;
+    if (focus) focus.tabIndex = -1;
+    (focus ?? panel?.root.querySelector<HTMLElement>('[aria-pressed="true"]'))?.focus({ preventScroll: true });
+    if (id) {
+      const inspector = rootEl.querySelector('.pgp-inspector');
+      const top = inspector?.getBoundingClientRect().top;
+      if (top !== undefined && (top < 0 || top > window.innerHeight - 160)) {
+        inspector?.scrollIntoView({ block: 'start' });
+      }
+    }
+  };
+
   const paint = () => {
     setDropdownCleanup(null);
     const prevMain = rootEl.querySelector('.pgp-main') as HTMLElement | null;
@@ -898,7 +926,17 @@ export function renderPlan(
     activeMain = null;
 
     rootEl.setAttribute('data-theme', theme);
-    clearNode(rootEl);
+    // Keep the comparison controls mounted so the change list retains its scroll position.
+    if (comparison && panel?.root.parentNode === rootEl) {
+      while (rootEl.lastChild && rootEl.lastChild !== panel.root) rootEl.lastChild.remove();
+    } else clearNode(rootEl);
+
+    if (comparison) {
+      panel ??= renderComparisonPanel(comparison, switchPlan,
+        currentOpts.showCopyForLlm !== false, currentOpts.showDiagnostics !== false);
+      panel.activate(side);
+      if (panel.root.parentNode !== rootEl) rootEl.appendChild(panel.root);
+    }
 
     if (currentOpts.showHeader !== false) {
       rootEl.appendChild(
@@ -997,7 +1035,7 @@ export function renderPlan(
             const active = mv === metric || (mv === 'exclusiveTime' && metric === 'inclusiveTime');
             const b = h('button', { type: 'button', className: `pgp-btn pgp-btn-sm ${active ? 'active' : ''}` }, ml);
             b.addEventListener('click', () => {
-              metric = mv;
+              currentOpts.metric = metric = mv;
               emitState();
               paint();
             });
@@ -1010,7 +1048,7 @@ export function renderPlan(
               metricOpts,
               metric,
               (nextMetric, viaKeyboard) => {
-                metric = nextMetric;
+                currentOpts.metric = metric = nextMetric;
                 emitState();
                 paint();
                 if (viaKeyboard) {
@@ -1195,8 +1233,12 @@ export function renderPlan(
       return parsed;
     },
     update(nextPlan: string | unknown, nextOptions?: RenderOptions) {
-      parsed = parsePlan(nextPlan);
-      diagnostics = diagnosePlan(parsed);
+      const { compareWith } = { ...currentOpts, ...nextOptions };
+      const next = compareWith === undefined ? undefined : comparePlans(compareWith, nextPlan);
+      ({ parsed, diagnostics } = next?.after.representative ?? analyzePlan(nextPlan));
+      comparison = next;
+      panel = undefined;
+      side = 'after';
       if (nextOptions) {
         currentOpts = { ...currentOpts, ...nextOptions };
         if (nextOptions.view) view = nextOptions.view;
@@ -1225,6 +1267,7 @@ export function renderPlan(
       paint();
     },
     setMetric(m: MetricMode | 'auto') {
+      currentOpts.metric = m;
       metric = resolveMetric(parsed, m);
       emitState();
       paint();
@@ -1234,9 +1277,7 @@ export function renderPlan(
       theme = t;
       paint();
     },
-    getState() {
-      return { view, metric, selectedNodeId: selectedId };
-    },
+    getState,
     destroy() {
       setDropdownCleanup(null);
       detachScrollListener();

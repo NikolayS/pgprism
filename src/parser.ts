@@ -185,12 +185,17 @@ export function buildDisplayTitle(node: {
   relationName?: string;
   cteName?: string;
   functionName?: string;
+  customPlanProvider?: string;
   schema?: string;
   alias?: string;
 }): string {
   let label = node.nodeType;
-  if (label === 'ModifyTable' && node.operation) {
+  if (label === 'Foreign Scan' && node.operation && node.operation !== 'Select') {
+    label = `Foreign ${node.operation}`;
+  } else if (label === 'ModifyTable' && node.operation) {
     label = node.operation;
+  } else if (label === 'Custom Scan' && node.customPlanProvider) {
+    label += ` (${node.customPlanProvider})`;
   } else if (label === 'Aggregate') {
     if (node.strategy === 'Sorted') label = 'GroupAggregate';
     else if (node.strategy === 'Hashed') label = 'HashAggregate';
@@ -221,15 +226,15 @@ export function buildDisplayTitle(node: {
     if (node.alias) on = ` on ${quoteIdentifier(node.alias)}`;
   } else if (node.nodeType === 'Values Scan') {
     if (node.alias) on = ` on ${quoteIdentifier(node.alias)}`;
-  } else if (node.nodeType === 'Function Scan') {
+  } else if (node.nodeType === 'Function Scan' || node.nodeType === 'Table Function Scan') {
     if (node.functionName) {
-      on = formatScanTarget(node.schema, node.functionName, node.alias);
+      on = formatScanTarget(node.schema, node.functionName, node.alias, true);
     } else if (node.alias) {
       on = ` on ${quoteIdentifier(node.alias)}`;
     }
   } else {
     const targetName = node.relationName ?? node.cteName;
-    on = formatScanTarget(node.schema, targetName, node.alias);
+    on = formatScanTarget(node.schema, targetName, node.alias, true);
   }
 
   return `${prefix}${label}${dir}${using}${on}`;
@@ -284,6 +289,8 @@ const NODE_FIELD_SPECS: FieldSpec[] = [
   ['Operation', 'operation', 's'],
   ['Command', 'command', 's'],
   ['Custom Plan Provider', 'customPlanProvider', 's'],
+  ['Relations', 'foreignRelations', 's', 1],
+  ['Remote SQL', 'remoteSql', 's', 1],
   ['Inner Unique', 'innerUnique', 'b', 1],
   ['Single Copy', 'singleCopy', 'b', 1],
   ['Disabled', 'disabled', 'b', 1],
@@ -381,8 +388,28 @@ function parseJsonNode(o: JsonObj, depth: number, counter: { n: number }): PlanN
     if (val !== undefined) nodeRec[prop] = val;
   }
 
+  // Preserve repeated keys, empty sets and any intermediate sort. Flatten
+  // JSON's batches in EXPLAIN order so TEXT and JSON compare alike.
+  if (Array.isArray(o['Grouping Sets'])) {
+    const lines: string[] = [];
+    for (const set of o['Grouping Sets']) {
+      const sort = strArr(set?.['Sort Key']);
+      if (sort?.length) lines.push(`Sort Key: ${sort.join(', ')}`);
+      for (const label of ['Hash Key', 'Group Key']) {
+        const groups = set?.[label + 's'];
+        if (!Array.isArray(groups)) continue;
+        for (const keys of groups) {
+          const items = strArr(keys);
+          if (items) lines.push(`${label}: ${items.join(', ') || '()'}`);
+        }
+      }
+    }
+    if (lines.length) node.groupingSets = lines;
+  }
+
   node.neverExecuted = node.actualLoops === 0;
   node.buffers = parseBuffersFromObj(o);
+  node.buffersRecorded = o['Shared Hit Blocks'] !== undefined || sumBufferBlocks(node.buffers) > 0;
   node.ioTimings = parseIoFromObj(o);
   node.wal = parseWalFromObj(o);
   node.fullSortGroups = parseSortGroups(o['Full-sort Groups']);
@@ -442,7 +469,7 @@ function parseJsonNode(o: JsonObj, depth: number, counter: { n: number }): PlanN
       }));
   }
 
-  const functionName = str(o['Function Name']);
+  const functionName = str(o['Function Name']) ?? str(o['Table Function Name']);
   if (functionName) {
     node.extra = { ...(node.extra ?? {}), functionName };
   }
@@ -587,11 +614,14 @@ function parseSettingsLine(line: string): Record<string, string> {
   return out;
 }
 
+const actualRe = /\s+\(actual(?:\s+time=(\d+(?:\.\d+)?)\.\.(\d+(?:\.\d+)?))?\s+rows=(\d+(?:\.\d+)?)\s+loops=(\d+)\)\s*$/;
+const costRe = /\s+\(cost=(\d+(?:\.\d+)?)\.\.(\d+(?:\.\d+)?)\s+rows=(\d+(?:\.\d+)?)\s+width=(\d+)\)\s*$/;
+const neverExecRe = /\s+\(never executed\)\s*$/;
+
 function parseNodeHeader(rawTitle: string, node: PlanNode): void {
   let rest = rawTitle.trim();
 
   // Extract trailing clauses: (cost=...) (actual ...) or (never executed)
-  const neverExecRe = /\s+\(never executed\)\s*$/;
   if (neverExecRe.test(rest)) {
     node.neverExecuted = true;
     node.actualLoops = 0;
@@ -599,7 +629,6 @@ function parseNodeHeader(rawTitle: string, node: PlanNode): void {
     rest = rest.replace(neverExecRe, '');
   }
 
-  const actualRe = /\s+\(actual(?:\s+time=(\d+(?:\.\d+)?)\.\.(\d+(?:\.\d+)?))?\s+rows=(\d+(?:\.\d+)?)\s+loops=(\d+)\)\s*$/;
   const actMatch = actualRe.exec(rest);
   if (actMatch) {
     if (actMatch[1] !== undefined) node.actualStartupTime = Number(actMatch[1]);
@@ -610,7 +639,6 @@ function parseNodeHeader(rawTitle: string, node: PlanNode): void {
     rest = rest.slice(0, actMatch.index);
   }
 
-  const costRe = /\s+\(cost=(\d+(?:\.\d+)?)\.\.(\d+(?:\.\d+)?)\s+rows=(\d+(?:\.\d+)?)\s+width=(\d+)\)\s*$/;
   const costMatch = costRe.exec(rest);
   if (costMatch) {
     node.startupCost = Number(costMatch[1]);
@@ -635,13 +663,13 @@ function parseNodeHeader(rawTitle: string, node: PlanNode): void {
 
   const dmlMatch = /^(?:Foreign )?(Insert|Update|Delete|Merge) on (.+)$/.exec(t);
   if (dmlMatch) {
-    node.nodeType = 'ModifyTable';
+    node.nodeType = t.startsWith('Foreign ') ? 'Foreign Scan' : 'ModifyTable';
     node.operation = dmlMatch[1];
     assignTarget(dmlMatch[2]!, node);
     return;
   }
 
-  const idxMatch = /^(Index Only Scan|Index Scan)(?: (Backward))? using (\S+) on (.+)$/.exec(t);
+  const idxMatch = /^(Index Only Scan|Index Scan)(?: (Backward))? using ("(?:[^"]|"")*"|[^\s"]+) on (.+)$/.exec(t);
   if (idxMatch) {
     node.nodeType = idxMatch[1]!;
     node.scanDirection = idxMatch[2] ?? 'Forward';
@@ -661,6 +689,14 @@ function parseNodeHeader(rawTitle: string, node: PlanNode): void {
   if (subqMatch) {
     node.nodeType = 'Subquery Scan';
     node.alias = unquote(subqMatch[1]!);
+    return;
+  }
+
+  const custom = /^Custom Scan \((.+?)\)(?: on (.+))?$/.exec(t);
+  if (custom) {
+    node.nodeType = 'Custom Scan';
+    node.customPlanProvider = custom[1];
+    if (custom[2]) assignTarget(custom[2], node);
     return;
   }
 
@@ -722,42 +758,14 @@ function unquote(s: string): string {
 }
 
 function splitTarget(raw: string): { schema?: string; name?: string; alias?: string } {
-  const tokens: string[] = [];
-  let i = 0;
-  const s = raw.trim();
-  while (i < s.length) {
-    while (i < s.length && s[i] === ' ') i++;
-    if (i >= s.length) break;
-    if (s[i] === '"') {
-      let end = i + 1;
-      while (end < s.length) {
-        if (s[end] === '"' && s[end + 1] === '"') end += 2;
-        else if (s[end] === '"') {
-          end++;
-          break;
-        } else end++;
-      }
-      tokens.push(s.slice(i, end));
-      i = end;
-    } else {
-      let end = i;
-      while (end < s.length && s[end] !== ' ') end++;
-      tokens.push(s.slice(i, end));
-      i = end;
-    }
-  }
-  const first = tokens[0] ?? '';
-  const dot = first.indexOf('.');
-  let schema: string | undefined;
-  let name: string | undefined;
-  if (dot > 0 && !first.startsWith('"')) {
-    schema = unquote(first.slice(0, dot));
-    name = unquote(first.slice(dot + 1));
-  } else {
-    name = unquote(first);
-  }
-  const alias = tokens[1] ? unquote(tokens[1]) : name;
-  return { schema, name, alias };
+  // Split at unquoted dots and spaces only. Quoted schema, relation and
+  // alias names may themselves contain dots, spaces and doubled quotes.
+  const tokens = raw.match(/"(?:[^"]|"")*"|[^\s."]+|\./g) ?? [];
+  const qualified = tokens[1] === '.';
+  const schema = qualified ? unquote(tokens[0]!) : undefined;
+  const name = unquote(tokens[qualified ? 2 : 0] ?? '');
+  const alias = tokens[qualified ? 3 : 1];
+  return { schema, name, alias: alias ? unquote(alias) : name };
 }
 
 function assignTarget(raw: string, node: PlanNode): void {
@@ -805,7 +813,10 @@ function parseNodeDetailLine(trimmed: string, node: PlanNode): void {
     node.singleCopy = true;
     return;
   }
-  if (parseBuffersLine(trimmed, node.buffers)) return;
+  if (parseBuffersLine(trimmed, node.buffers)) {
+    node.buffersRecorded = true;
+    return;
+  }
   const io = parseIoLine(trimmed);
   if (io) {
     node.ioTimings = io;
@@ -930,6 +941,17 @@ function parseNodeDetailLine(trimmed: string, node: PlanNode): void {
   if (colon <= 0) return;
   const k = trimmed.slice(0, colon).trim();
   const v = trimmed.slice(colon + 1).trim();
+
+  if (node.nodeType === 'Aggregate' && (k === 'Hash Key' || k === 'Sort Key' ||
+      (k === 'Group Key' && (node.groupKey || node.groupingSets || v === '()')))) {
+    // The second line disambiguates a simple GROUP BY from multiple sets.
+    if (node.groupKey) {
+      node.groupingSets = [`Group Key: ${node.groupKey.join(', ')}`];
+      delete node.groupKey;
+    }
+    (node.groupingSets ??= []).push(`${k}: ${v}`);
+    return;
+  }
 
   const spec = TEXT_DETAIL_MAP.get(k);
   if (spec) {
@@ -1114,6 +1136,18 @@ function parseJitTextLines(lines: string[], jit: JitStats): void {
   }
 }
 
+// COSTS OFF can leave a bare operator name. Match whole captions so
+// arbitrary prose doesn't become a node just because it has a second line.
+function bareOperator(title: string): boolean {
+  const name = title.replace(/^(?:Parallel )?(?:Async )?/, '');
+  return /^(?:Seq|Index(?: Only)?|Bitmap (?:Heap|Index)|Tid(?: Range)?|Subquery|CTE|Function|Table Function|Values|WorkTable|Named Tuplestore|Foreign|Custom|Sample) Scan(?: Backward)?(?: \(.+?\))?(?: using .+)?(?: on .+)?$/.test(name) ||
+    /^(?:Foreign )?(?:Insert|Update|Delete|Merge) on .+$/.test(name) ||
+    /^(?:Hash|Merge|Nested Loop)(?: (?:Left|Right|Full|Semi|Anti|Right Semi|Right Anti))? Join$/.test(name) ||
+    /^(?:Partial |Finalize )?(?:Hash|Group|Mixed)?Aggregate$/.test(name) ||
+    /^(?:Hash)?SetOp(?: (?:Intersect|Except)(?: All)?)?$/.test(name) ||
+    /^(?:Nested Loop|Sort|Incremental Sort|Gather|Gather Merge|Limit|Materialize|Memoize|Hash|Unique|Append|Merge Append|WindowAgg|Result|ProjectSet|LockRows|ModifyTable|Group|Recursive Union|BitmapAnd|BitmapOr)$/.test(name);
+}
+
 function parseTextPlan(raw: string): Omit<ParsedExplain, ComputedMetricFields> {
   const lines = stripPsqlDecorations(raw);
   if (lines.length === 0) {
@@ -1124,28 +1158,46 @@ function parseTextPlan(raw: string): Omit<ParsedExplain, ComputedMetricFields> {
   const rootIndent = rootLine.length - rootLine.trimStart().length;
   const counter = { n: 0 };
   const root = createEmptyNode(`n${counter.n++}`, 0);
-  parseNodeHeader(rootLine.trim(), root);
+  // A pasted subtree can start with a child arrow.
+  parseNodeHeader(rootLine.trim().replace(/^->\s+/, ''), root);
 
-  if (root.nodeType === 'Unknown' || (!rootLine.includes('(cost=') && !rootLine.includes('(actual') && !rootLine.includes('(never executed)') && lines.length === 1 && !/^(Seq|Index|Bitmap|Sort|Hash|Limit|Result|Aggregate|Nested|Merge|Gather|Append|Unique|Subquery|Values|Function|CTE|Materialize|Memoize|WindowAgg|LockRows|ProjectSet|SetOp|Recursive|ModifyTable|Insert|Update|Delete)/i.test(root.nodeType))) {
+  if (root.nodeType === 'Unknown' ||
+      (root.totalCost === undefined && root.actualLoops === undefined && !bareOperator(root.displayTitle))) {
     throw new Error('Input does not look like a valid PostgreSQL EXPLAIN plan');
   }
 
   interface Frame {
     node: PlanNode;
     nodeIndent: number;
-    pendingSubplan?: string;
+    pendingSubplan?: { name: string; indent: number };
     activeWorker?: { stats: WorkerStats; indent: number; inJit: boolean; jitLines: string[] };
   }
 
   const stack: Frame[] = [{ node: root, nodeIndent: rootIndent }];
   const footerLines: string[] = [];
   let inFooter = false;
+  let seenExecutionTime = false;
 
   for (let i = 1; i < lines.length; i++) {
     const line = lines[i]!;
     const trimmed = line.trim();
     if (!trimmed) continue;
     const indent = line.length - line.trimStart().length;
+
+    // Check even after entering the footer. Otherwise a second statement
+    // can silently replace the first tree's planning and execution times.
+    const execution = trimmed.startsWith('Execution Time:');
+    // A partitioned ModifyTable can list indented targets without arrows.
+    const target = !inFooter && /^(?:Foreign )?(?:Insert|Update|Delete|Merge) on /.test(trimmed) &&
+      stack.some(frame => frame.node.nodeType === 'ModifyTable' && indent > frame.nodeIndent);
+    const secondRoot = !trimmed.startsWith('->') && (
+      costRe.test(trimmed) || actualRe.test(trimmed) || neverExecRe.test(trimmed) ||
+      (!target && bareOperator(trimmed)) || /^[\[{]\s*(?:\{|"Plan"|$)/.test(trimmed)
+    );
+    if (secondRoot || trimmed === 'QUERY PLAN' || trimmed === '---' || (execution && seenExecutionTime)) {
+      throw new Error('Multiple plans in one run. Separate plans with --- on its own line or use { runs: [...] }.');
+    }
+    if (execution) seenExecutionTime = true;
 
     if (!inFooter && indent <= rootIndent + 1 && isTopLevelFooterStart(trimmed)) {
       inFooter = true;
@@ -1166,14 +1218,17 @@ function parseTextPlan(raw: string): Omit<ParsedExplain, ComputedMetricFields> {
       const child = createEmptyNode(`n${counter.n++}`, parentFrame.node.depth + 1);
       parseNodeHeader(arrowMatch[2]!, child);
 
-      if (parentFrame.pendingSubplan) {
-        child.subplanName = parentFrame.pendingSubplan;
-        child.parentRelationship = /^(CTE |InitPlan )/.test(parentFrame.pendingSubplan)
-          ? 'InitPlan'
-          : 'SubPlan';
-        parentFrame.pendingSubplan = undefined;
+      const header = parentFrame.pendingSubplan;
+      // Older unnumbered headers can introduce several siblings. The
+      // ordinary outer/inner inputs resume on dedent.
+      const grouped = header && /^(?:SubPlan|InitPlan)$/.test(header.name);
+      if (header && (!grouped || arrowIndent > header.indent)) {
+        child.subplanName = header.name;
+        child.parentRelationship = /^(CTE |InitPlan\b)/.test(header.name) ? 'InitPlan' : 'SubPlan';
+        if (!grouped) parentFrame.pendingSubplan = undefined;
       } else {
-        child.parentRelationship = parentFrame.node.plans.length === 0 ? 'Outer' : 'Inner';
+        parentFrame.pendingSubplan = undefined;
+        child.parentRelationship = parentFrame.node.plans.some(p => p.parentRelationship === 'Outer') ? 'Inner' : 'Outer';
       }
 
       parentFrame.node.plans.push(child);
@@ -1182,13 +1237,14 @@ function parseTextPlan(raw: string): Omit<ParsedExplain, ComputedMetricFields> {
     }
 
     // Check for CTE / InitPlan / SubPlan headers ("SubPlan 2" up to PG 18, "SubPlan expr_1" from PG 19)
-    if (/^(CTE \S+|(?:InitPlan|SubPlan) \w+.*)$/.test(trimmed)) {
+    // PostgreSQL prints the raw CTE name here, including embedded spaces.
+    if (/^(CTE .+|(?:InitPlan|SubPlan)(?: \w+.*)?)$/.test(trimmed)) {
       while (stack.length > 1 && indent <= stack[stack.length - 1]!.nodeIndent) {
         stack.pop();
       }
       const owner = stack[stack.length - 1]!;
       owner.activeWorker = undefined;
-      owner.pendingSubplan = trimmed;
+      owner.pendingSubplan = { name: trimmed, indent };
       continue;
     }
 
@@ -1337,7 +1393,7 @@ function parseTextPlan(raw: string): Omit<ParsedExplain, ComputedMetricFields> {
     } else if (trimmed.startsWith('Query Parameters:')) {
       queryParameters = trimmed.slice('Query Parameters:'.length).trim();
     } else if (trimmed.startsWith('Trigger')) {
-      const m = /^Trigger(?:\s+(.+?))?(?:\s+for constraint\s+(\S+))?(?:\s+on\s+(\S+))?:\s*(?:time=(\d+(?:\.\d+)?)\s+)?calls=(\d+)$/.exec(trimmed);
+      const m = /^Trigger(?:\s+(?!for constraint )(.+?))?(?:\s+for constraint\s+(.+?))?(?:\s+on\s+(.+?))?:\s*(?:time=(\d+(?:\.\d+)?)\s+)?calls=(\d+)$/.exec(trimmed);
       if (m) {
         triggers.push({
           name: m[1] ?? m[2] ?? 'Trigger',
@@ -1387,7 +1443,7 @@ function detectPlanFlags(
     if (n.actualLoops !== undefined || n.neverExecuted) isAnalyze = true;
     if (n.totalCost !== undefined || n.startupCost !== undefined) hasCosts = true;
     if (n.actualTotalTime !== undefined || n.actualStartupTime !== undefined) hasTiming = true;
-    if (sumBufferBlocks(n.buffers) > 0) hasBuffers = true;
+    if (n.buffersRecorded) hasBuffers = true;
     for (const c of n.plans) walk(c);
   };
   walk(root);
@@ -1417,23 +1473,139 @@ type ComputedMetricFields =
   | 'byNodeType'
   | 'subplanTargets';
 
+// A CTE producer is displayed under its owner but its work is included in
+// the scans that pull rows from it. Keep the display tree and totals intact.
+function cteReaders(root: PlanNode) {
+  const scopes = new Map<string, PlanNode>();
+  const readers = new Map<PlanNode, PlanNode[]>();
+  function visit(n: PlanNode) {
+    const saved = new Map<string, PlanNode | undefined>();
+    for (const c of n.plans) {
+      if (c.parentRelationship !== 'InitPlan' || !c.subplanName?.startsWith('CTE ')) continue;
+      const name = unquote(c.subplanName.slice(4));
+      saved.set(name, scopes.get(name));
+      scopes.set(name, c);
+    }
+    const producer = n.cteName && scopes.get(n.cteName);
+    if (producer && n.nodeType === 'CTE Scan' && (n.actualLoops ?? 0) > 0) {
+      const scans = readers.get(producer) ?? [];
+      scans.push(n);
+      readers.set(producer, scans);
+    }
+    for (const c of n.plans) visit(c);
+    for (const [name, prev] of saved) {
+      if (prev) scopes.set(name, prev);
+      else scopes.delete(name);
+    }
+  }
+  visit(root);
+  return readers;
+}
+
+// Several readers can each advance a materialized CTE. EXPLAIN reports
+// only their combined producer work. Allocate it in proportion to each
+// reader's residual for *that counter*, never charging more than it has.
+// Carry the remainder forward so whole blocks stay whole and sum exactly.
+function deductCteWork(producer: PlanNode, scans: PlanNode[]) {
+  function deduct(amount: number, get: (n: PlanNode) => number,
+                  set: (n: PlanNode, v: number) => void, integer = false) {
+    if (amount <= 0) return;
+    let capacity = scans.reduce((total, n) => total + get(n), 0);
+    let left = Math.min(amount, capacity);
+    for (const scan of scans) {
+      if (left <= 0 || capacity <= 0) break;
+      const value = get(scan);
+      const share = value === capacity ? left : left * (value / capacity);
+      const charge = Math.min(value, left, integer ? Math.round(share) : share);
+      set(scan, value - charge);
+      capacity -= value;
+      left -= charge;
+    }
+  }
+
+  deduct(producer.inclusiveTimeMs, n => n.exclusiveTimeMs, (n, v) => n.exclusiveTimeMs = v);
+  const io = producer.ioTimings;
+  deduct((io?.totalReadMs ?? 0) + (io?.totalWriteMs ?? 0),
+    n => n.exclusiveIoMs, (n, v) => n.exclusiveIoMs = v);
+  for (const group of ['shared', 'local', 'temp'] as const) {
+    for (const key of ['read', 'written'] as const) {
+      deduct(producer.buffers[group][key], n => n.exclusiveBuffers[group][key],
+        (n, v) => n.exclusiveBuffers[group][key] = v, true);
+    }
+    if (group === 'temp') continue;
+    for (const key of ['hit', 'dirtied'] as const) {
+      deduct(producer.buffers[group][key], n => n.exclusiveBuffers[group][key],
+        (n, v) => n.exclusiveBuffers[group][key] = v, true);
+    }
+  }
+  for (const scan of scans) finishExclusive(scan);
+}
+
+function finishExclusive(node: PlanNode) {
+  const b = node.exclusiveBuffers;
+  node.exclusiveBufferBlocks = sumBufferBlocks(b);
+  node.exclusiveDiskBlocks = b.shared.read + b.local.read + b.temp.read + b.temp.written;
+  node.exclusiveCpuMs = Math.max(0, node.exclusiveTimeMs - node.exclusiveIoMs);
+}
+
+// Follow demand through the execution tree. A lazy materialized CTE can
+// stop early only if *all* executed readers could have stopped early.
+function partialInputs(root: PlanNode, readers: Map<PlanNode, PlanNode[]>) {
+  const partial = new Set<PlanNode>();
+  const producerOf = new Map<PlanNode, PlanNode>();
+  const pending = new Map<PlanNode, number>();
+  for (const [producer, scans] of readers) {
+    pending.set(producer, scans.length);
+    for (const scan of scans) producerOf.set(scan, producer);
+  }
+  function mark(n: PlanNode) {
+    if (partial.has(n)) return;
+    partial.add(n);
+    const producer = producerOf.get(n);
+    if (producer) {
+      const remaining = pending.get(producer)! - 1;
+      pending.set(producer, remaining);
+      if (!remaining) mark(producer);
+    }
+    // These operators consume all input before returning their first row.
+    if (n.nodeType === 'Sort' || n.nodeType === 'Hash' || n.nodeType === 'Bitmap Heap Scan' ||
+        (n.nodeType === 'Aggregate' && ['Plain', 'Hashed'].includes(n.strategy ?? ''))) return;
+    for (const child of n.plans) {
+      if (child.parentRelationship !== 'InitPlan' && child.parentRelationship !== 'SubPlan') mark(child);
+    }
+  }
+  function visit(n: PlanNode) {
+    // Partitioned windows must keep reading to find the next partition.
+    const windowStop = n.runCondition && !/\bPARTITION BY\b/i.test(n.windowDef ?? '');
+    for (const child of n.plans) {
+      const probe = child.parentRelationship === 'Inner' && n.nodeType === 'Nested Loop' &&
+        (n.innerUnique || n.joinType === 'Semi' || n.joinType === 'Anti');
+      if (child.parentRelationship === 'InitPlan') {
+        // Pre-19 numeric InitPlan names don't reveal EXISTS. Returning exactly
+        // one row from a many-row input is consistent with an existence check.
+        if (/^InitPlan (?:\d+\b|exists_)/.test(child.subplanName ?? '') && child.actualRows === 1) mark(child);
+      } else if (child.parentRelationship === 'SubPlan') {
+        // A hashed SubPlan drains its input before probing, even under LIMIT.
+        const expr = [n.filter, n.joinFilter, n.indexCond, n.oneTimeFilter, ...(n.output ?? [])].join(' ');
+        const hashed = Array.from(expr.matchAll(/\bhashed\s+(SubPlan\s+\w+)\b/g))
+          .some(m => m[1] === child.subplanName);
+        if (!hashed) mark(child);
+      } else if (n.nodeType === 'Limit' || n.nodeType === 'Merge Join' || windowStop || probe) {
+        mark(child);
+      }
+      visit(child);
+    }
+  }
+  visit(root);
+  return partial;
+}
+
 function computeMetrics(base: Omit<ParsedExplain, ComputedMetricFields>): ParsedExplain {
   const { plan } = base;
 
-  const executedCtes = new Set<string>();
-  const collectCteScans = (n: PlanNode) => {
-    if (n.nodeType === 'CTE Scan' && n.cteName && !n.neverExecuted && (n.actualLoops ?? 0) > 0) {
-      executedCtes.add(n.cteName);
-    }
-    for (const c of n.plans) collectCteScans(c);
-  };
-  collectCteScans(plan);
-
   const isParallelGather = (n: PlanNode) => n.nodeType === 'Gather' || n.nodeType === 'Gather Merge';
-  const isLazyCteInitPlan = (c: PlanNode) =>
-    c.parentRelationship === 'InitPlan' &&
-    Boolean(c.subplanName?.startsWith('CTE ')) &&
-    executedCtes.has(c.subplanName!.slice(4));
+  const readers = cteReaders(plan);
+  const partial = partialInputs(plan, readers);
 
   // `procs`: number of processes in the parallel section (1 outside one). Under Gather /
   // Gather Merge, PostgreSQL counts loops over all processes, and these processes run at the
@@ -1473,13 +1645,26 @@ function computeMetrics(base: Omit<ParsedExplain, ComputedMetricFields>): Parsed
       }
     }
 
+    if (node.nodeType === 'BitmapAnd' || node.nodeType === 'BitmapOr') {
+      node.rowEstimateNote = 'Bitmap row counts unavailable';
+    } else if (node.planRows === undefined || node.actualRows === undefined) {
+      node.rowEstimateNote = 'Row counts unavailable';
+    } else if (partial.has(node) && node.rowEstimateDirection === 'over') {
+      node.rowEstimateNote = 'Input may have stopped early';
+    } else if (loops > 1 && node.actualRows === 0 && node.planRows > 0) {
+      // Older EXPLAIN formats round averages to whole rows. Even there,
+      // a displayed zero means at most half a row per execution.
+      node.rowEstimateLowerBound = node.planRows / 0.5;
+      node.rowEstimateNote = 'Per-loop average may round to zero';
+    }
+
     // Inclusive & exclusive execution time
+    const children = node.plans.filter(c => !readers.has(c));
     const divisor = Math.max(Math.min(procs, loops), 1);
     if (node.actualTotalTime !== undefined && loops > 0) {
       node.inclusiveTimeMs = (node.actualTotalTime * loops) / divisor;
       let childTimeSum = 0;
-      for (const c of node.plans) {
-        if (isLazyCteInitPlan(c)) continue;
+      for (const c of children) {
         childTimeSum += c.inclusiveTimeMs;
         if (procs > 1) node.inclusiveTimeMs = Math.max(node.inclusiveTimeMs, c.inclusiveTimeMs);
       }
@@ -1501,7 +1686,7 @@ function computeMetrics(base: Omit<ParsedExplain, ComputedMetricFields>): Parsed
     node.totalBufferBlocks = sumBufferBlocks(node.buffers);
     const exB = emptyBufferStats();
     const sumChild = (fn: (b: BufferStats) => number) =>
-      node.plans.reduce((acc, c) => (isLazyCteInitPlan(c) ? acc : acc + fn(c.buffers)), 0);
+      children.reduce((acc, c) => acc + fn(c.buffers), 0);
     exB.shared.hit = Math.max(0, node.buffers.shared.hit - sumChild((b) => b.shared.hit));
     exB.shared.read = Math.max(0, node.buffers.shared.read - sumChild((b) => b.shared.read));
     exB.shared.dirtied = Math.max(0, node.buffers.shared.dirtied - sumChild((b) => b.shared.dirtied));
@@ -1513,25 +1698,23 @@ function computeMetrics(base: Omit<ParsedExplain, ComputedMetricFields>): Parsed
     exB.temp.read = Math.max(0, node.buffers.temp.read - sumChild((b) => b.temp.read));
     exB.temp.written = Math.max(0, node.buffers.temp.written - sumChild((b) => b.temp.written));
     node.exclusiveBuffers = exB;
-    node.exclusiveBufferBlocks = sumBufferBlocks(exB);
     node.totalDiskBlocks =
       node.buffers.shared.read + node.buffers.local.read + node.buffers.temp.read + node.buffers.temp.written;
-    node.exclusiveDiskBlocks =
-      exB.shared.read + exB.local.read + exB.temp.read + exB.temp.written;
 
     // I/O timing & estimated CPU* split
     const nodeIo = (node.ioTimings?.totalReadMs ?? 0) + (node.ioTimings?.totalWriteMs ?? 0);
-    const childIo = node.plans.reduce(
-      (acc, c) => (isLazyCteInitPlan(c) ? acc : acc + (c.ioTimings?.totalReadMs ?? 0) + (c.ioTimings?.totalWriteMs ?? 0)),
+    const childIo = children.reduce(
+      (acc, c) => acc + (c.ioTimings?.totalReadMs ?? 0) + (c.ioTimings?.totalWriteMs ?? 0),
       0
     );
     node.exclusiveIoMs = Math.max(0, nodeIo - childIo);
-    node.exclusiveCpuMs = Math.max(0, node.exclusiveTimeMs - node.exclusiveIoMs);
+    finishExclusive(node);
 
     return childCount;
   };
 
   const nodeCount = walkBottomUp(plan);
+  for (const [producer, scans] of readers) deductCteWork(producer, scans);
 
   const effectiveTotalTimeMs =
     base.executionTimeMs && base.executionTimeMs > 0
@@ -1730,6 +1913,9 @@ function parseJsonExplain(rawInput: string | unknown): Omit<ParsedExplain, Compu
     parsed = rawInput;
   }
 
+  if (Array.isArray(parsed) && parsed.length > 1) {
+    throw new Error('Expected one plan per run. Separate plans with --- on its own line or use { runs: [...] }.');
+  }
   const rootDoc = Array.isArray(parsed) ? parsed[0] : parsed;
   if (!rootDoc || typeof rootDoc !== 'object' || !('Plan' in rootDoc)) {
     throw new Error('Invalid EXPLAIN JSON: missing top-level "Plan" object');
@@ -1740,6 +1926,9 @@ function parseJsonExplain(rawInput: string | unknown): Omit<ParsedExplain, Compu
     throw new Error('Invalid EXPLAIN JSON: "Plan" must be an object');
   }
 
+  if (!str((planObj as JsonObj)['Node Type'])?.trim()) {
+    throw new Error('Invalid EXPLAIN JSON: missing root Node Type');
+  }
   const plan = parseJsonNode(planObj as JsonObj, 0, { n: 0 });
   const planningTimeMs = num(doc['Planning Time']);
   const executionTimeMs = num(doc['Execution Time']);

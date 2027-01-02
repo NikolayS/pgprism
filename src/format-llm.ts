@@ -80,13 +80,16 @@ export function formatNodeForLLM(
     out.push(`- Cost: ${(node.startupCost ?? 0).toFixed(2)}..${node.totalCost.toFixed(2)} (self ${node.exclusiveCost.toFixed(2)})`);
   }
   if (parsed.isAnalyze && !node.neverExecuted) {
-    const dir =
+    const dir = node.rowEstimateNote || (
       node.rowEstimateDirection === 'exact'
         ? 'exact'
-        : `${node.rowEstimateDirection === 'under' ? 'under' : 'over'}estimated ${formatFactor(node.rowEstimateFactor)}`;
-    out.push(`- Rows: actual ${formatCount(node.totalActualRows)} vs est ${formatCount(node.totalPlanRows)} (${dir})`);
+        : `${node.rowEstimateDirection === 'under' ? 'under' : 'over'}estimated ${formatFactor(node.rowEstimateFactor)}`);
+    const actual = node.actualRows === undefined ? 'unavailable' : formatCount(node.totalActualRows);
+    const estimate = node.planRows === undefined ? 'unavailable' : formatCount(node.totalPlanRows);
+    out.push(`- Rows: actual ${actual} vs est ${estimate} (${dir})`);
   } else if (node.neverExecuted) {
-    out.push(`- Execution: never executed (est ${formatCount(node.totalPlanRows)} rows)`);
+    out.push('- Execution: never executed' +
+      (node.planRows === undefined ? '' : ` (est ${formatCount(node.totalPlanRows)} rows)`));
   }
 
   if (parsed.hasBuffers || sumBufferBlocks(node.buffers) > 0) {
@@ -120,8 +123,12 @@ export function formatNodeForLLM(
     ['Join Filter', node.joinFilter],
     ['Filter', node.filter],
     ['One-Time Filter', node.oneTimeFilter],
+    ['Run Condition', node.runCondition],
+    ['TID Cond', node.tidCond],
+    ['Conflict Filter', node.conflictFilter],
     ['Sort Key', node.sortKey?.join(', ')],
     ['Group Key', node.groupKey?.join(', ')],
+    ['Grouping Sets', node.groupingSets?.join(' · ')],
   ].filter((x): x is [string, string] => Boolean(x[1]));
 
   if (node.rowsRemovedByFilter) preds.push(['Rows Removed by Filter', `${formatCount(node.rowsRemovedByFilter)} / loop`]);

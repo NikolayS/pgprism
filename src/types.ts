@@ -114,6 +114,8 @@ export interface PlanNode {
   operation?: string;
   command?: string;
   customPlanProvider?: string;
+  foreignRelations?: string;
+  remoteSql?: string;
 
   parallelAware: boolean;
   asyncCapable: boolean;
@@ -146,11 +148,17 @@ export interface PlanNode {
   exclusiveCost: number;
   totalActualRows: number;
   totalPlanRows: number;
+  /** Raw ratio is retained even when the estimate cannot be assessed. */
   rowEstimateFactor: number;
+  rowEstimateNote?: string;
+  /** Conservative bound when a repeated scan reports a rounded zero. */
+  rowEstimateLowerBound?: number;
   rowEstimateDirection: 'exact' | 'over' | 'under';
 
   // Buffers (inclusive directly from PG, exclusive computed)
   buffers: BufferStats;
+  /** Distinguish missing counters from explicitly reported zeros. */
+  buffersRecorded?: boolean;
   exclusiveBuffers: BufferStats;
   totalBufferBlocks: number;
   exclusiveBufferBlocks: number;
@@ -203,6 +211,8 @@ export interface PlanNode {
 
   // Hash / HashAggregate
   groupKey?: string[];
+  /** Ordered Hash Key, Group Key and Sort Key lines for GROUPING SETS. */
+  groupingSets?: string[];
   hashBuckets?: number;
   originalHashBuckets?: number;
   hashBatches?: number;
@@ -377,15 +387,20 @@ export interface Diagnostic {
   nodeId: string;
   nodeTitle: string;
   metric?: string;
+  /** Target relation for a slow-trigger finding, when known. */
+  triggerRelation?: string;
 }
 
 export interface PlanState {
+  comparisonSide?: 'before' | 'after';
   view: ViewMode;
   metric: MetricMode;
   selectedNodeId: string | null;
 }
 
 export interface RenderOptions {
+  /** Optional baseline. The primary input is the after plan. */
+  compareWith?: unknown;
   theme?: ThemeMode;
   view?: ViewMode;
   metric?: MetricMode | 'auto';

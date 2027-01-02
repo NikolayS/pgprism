@@ -1047,3 +1047,204 @@ test('Embedded 1000px container fits parallel join table without horizontal over
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('comparison demo links both plan trees, switches back to single mode and handles narrow embeds', async t => {
+  const chrome = findChromeBinary();
+  const bundle = resolveBrowserBundle();
+  if (!chrome || !bundle) {
+    if (process.env.CI) assert.fail('Chrome and the browser build are required');
+    t.skip('Chrome or browser build unavailable');
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'pgprism-compare-'));
+  try {
+    const page = join(dir, 'compare.html');
+    const js = readFileSync(bundle, 'utf8').replace(/<\/script>/gi, '<\\/script>');
+    const demo = readFileSync('demo/index.html', 'utf8').replace(
+      /<!-- pgprism:inline-bundle:start -->[\s\S]*?<!-- pgprism:inline-bundle:end -->/,
+      () => `<script>${js}</script>`);
+    const check = `<pre id="results"></pre><script>
+      const byId = id => document.getElementById(id);
+      const result = [];
+      try {
+        byId('pasteDetails').open = true;
+        byId('compareSampleBtn').click();
+        const host = byId('comparison');
+        const sr = host.shadowRoot;
+        const q = s => sr.querySelector(s);
+        result.push(q('.pgp-compare').textContent.includes('737 MiB'), byId('viewer').hidden);
+        q('.pgp-compare summary').click();
+        const list = q('.pgp-change-list');
+        result.push(q('.pgp-persistent').textContent.includes('89'), q('.pgp-compare').textContent.includes('Shared hit rate'));
+        list.scrollTop = list.scrollHeight;
+        const atBottom = list.scrollTop;
+        list.querySelector('button:last-of-type').click();
+        result.push(atBottom > 0 && list.scrollTop === atBottom);
+        for (const side of ['before', 'after']) {
+          const link = q('.pgp-change button[aria-label^="Open ' + side + '"]');
+          const title = link.textContent;
+          link.click();
+          result.push(q('.pgp-insp-title').textContent === title, q('.pgp-compare details').open);
+        }
+        for (const width of [320, 680, 1100]) {
+          host.style.width = width + 'px';
+          const panel = q('.pgp-compare');
+          result.push(panel.scrollWidth <= panel.clientWidth + 1);
+        }
+        for (const id of ['planInput', 'afterInput']) {
+          byId(id).value = Array(3).fill(byId(id).value).join('\\n---\\n');
+        }
+        byId('compareBtn').click();
+        result.push(q('.pgp-compare').textContent.includes('3 runs'));
+        const firstRun = byId('planInput').value.split('\\n---\\n')[0].trim();
+        const previous = q('.pgp-compare');
+        byId('afterInput').value = 'Result\\n---\\nResult\\nSeq Scan on t';
+        byId('compareBtn').click();
+        result.push(/After run 2: .*---/.test(byId('pasteErr').textContent), previous === q('.pgp-compare'));
+        byId('afterInput').value = 'invalid';
+        byId('compareBtn').click();
+        result.push(!!byId('pasteErr').textContent, !!q('.pgp-compare'));
+        byId('applyPlanBtn').click();
+        result.push(!byId('viewer').hidden && host.hidden);
+        result.push(byId('viewer').getAttribute('plan') === firstRun);
+        const a = firstRun;
+        const handle = pgprism.renderPlan(host, a, { compareWith: a, showCopyForLlm:false, theme:'light' });
+        result.push(!q('.pgp-compare .pgp-btn-action'), handle.getState().comparisonSide === 'after');
+        handle.setMetric('rows');
+        q('.pgp-compare [aria-pressed]').click();
+        result.push(handle.getState().metric === 'rows');
+        result.push(handle.getState().comparisonSide === 'before');
+        const filtered = 'Seq Scan on t  (actual rows=2 loops=1)\\n  Filter: (name = \\'<b>staff</b>\\')';
+        handle.update(filtered.replace('staff', 'guest'), { compareWith: filtered });
+        q('.pgp-compare summary').click();
+        const condition = q('.pgp-condition');
+        result.push(condition.textContent.includes('<b>staff</b>'), condition.textContent.includes('<b>guest</b>'),
+          !condition.querySelector('b'));
+        const perf = q('.pgp-performance');
+        perf.open = true;
+        perf.dispatchEvent(new Event('toggle'));
+        result.push(perf.textContent.includes('Total rows'), perf.textContent.includes('2 → 2'));
+        for (const side of ['before', 'after']) {
+          perf.querySelector('button[aria-label^="Open ' + side + '"]').click();
+          result.push(handle.getState().comparisonSide === side, perf.open);
+        }
+        host.hidden = false;
+        const local = 'Seq Scan on t  (actual time=0.012..0.036 rows=4 loops=1)\\n  Buffers: local hit=7';
+        handle.update(local, { compareWith: local });
+        const localPerf = q('.pgp-performance');
+        localPerf.open = true;
+        localPerf.dispatchEvent(new Event('toggle'));
+        const metrics = [...localPerf.querySelectorAll('.pgp-node-metric')];
+        result.push(metrics.length === 4, metrics.every(m => m.offsetTop === metrics[0].offsetTop));
+        const union = (x, y) => 'Append\\n  ->  Seq Scan on t a\\n        Filter: (id = ' + x +
+          ')\\n  ->  Seq Scan on t a_1\\n        Filter: (id = ' + y + ')';
+        handle.update(union(23, 7), { compareWith: union(7, 23) });
+        result.push(!q('.pgp-compare').textContent.includes('No structural changes'),
+          q('.pgp-unpaired').querySelectorAll('button').length === 4);
+        q('.pgp-unpaired').closest('details').open = true;
+        for (const side of ['before', 'after']) {
+          const button = q('.pgp-unpaired [aria-label^="Open ' + side + ' row 2,"]');
+          result.push(button.textContent.includes(side === 'before' ? 'id = 7' : 'id = 23'));
+          button.click();
+          result.push(handle.getState().comparisonSide === side, handle.getState().selectedNodeId === 'n1');
+        }
+        handle.update(a, { compareWith: undefined });
+        result.push(!q('.pgp-compare'), handle.getState().comparisonSide === undefined);
+        handle.destroy();
+        result.push(!q('.pgp-root'));
+      } catch (e) { result.push(String(e), byId('pasteErr').textContent); }
+      byId('results').textContent = JSON.stringify(result);
+    </script>`;
+    writeFileSync(page, demo.replace('</body>', () => check + '</body>'));
+    const dom = await dumpDomWithRetry(chrome, page, dir);
+    const data = /<pre id="results">([\s\S]*?)<\/pre>/.exec(dom)?.[1];
+    assert.deepEqual(JSON.parse(data || '[]'), Array(45).fill(true));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('copy handles denied, missing and delayed writes in both embedding modes', async t => {
+  const chrome = findChromeBinary();
+  const bundle = resolveBrowserBundle();
+  if (!chrome || !bundle) {
+    if (process.env.CI) assert.fail('Chrome and the browser build are required');
+    t.skip('Chrome or browser build unavailable');
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'pgprism-copy-'));
+  try {
+    const page = join(dir, 'copy.html');
+    const js = readFileSync(bundle, 'utf8').replace(/<\/script>/gi, '<\\/script>');
+    writeFileSync(page, `<!doctype html><meta charset="utf-8">
+      <pre id="results"></pre><script>${js}</script>
+      <script type="module">
+      const result = {};
+      try {
+        for (const useShadow of [true, false]) {
+          const host = document.createElement('div');
+          document.body.append(host);
+          const plan = 'Seq Scan on orders  (actual rows=4 loops=1)';
+          const handle = pgprism.renderPlan(host, plan, { useShadow, compareWith: plan });
+          const root = host.shadowRoot || host;
+          const q = sel => root.querySelector(sel);
+          const btn = q('.pgp-compare .pgp-btn-action');
+          const expected = pgprism.formatComparisonForLLM(pgprism.comparePlans(plan, plan));
+          const check = (name, ok) => { result[name + (useShadow ? ' shadow' : ' light')] = !!ok; };
+          const focused = () => (useShadow ? root : document).activeElement;
+          const clipboard = value => Object.defineProperty(navigator, 'clipboard', { configurable:true, value });
+          let text;
+          clipboard({writeText: async val => { text = val; }});
+          btn.click();
+          await Promise.resolve();
+          check('success', text === expected && btn.textContent === 'Copied' && !q('dialog'));
+          for (const mode of ['rejected', 'missing', 'throws']) {
+            clipboard(mode === 'missing' ? undefined : {writeText() {
+              if (mode === 'throws') throw new Error('denied');
+              return Promise.reject(new Error('blocked'));
+            }});
+            btn.click();
+            await Promise.resolve();
+            const dialog = q('dialog');
+            const field = dialog.querySelector('textarea');
+            check(mode + ' content', dialog.open && field.readOnly && field.value === expected &&
+              btn.textContent !== 'Copied' && field.selectionStart === 0 && field.selectionEnd === expected.length);
+            field.setSelectionRange(0, 0);
+            dialog.querySelector('button').click();
+            check(mode + ' select', field.selectionEnd === expected.length && focused() === field);
+            dialog.querySelector('button:last-child').click();
+            // Another action can take focus before the queued close event.
+            const target = mode === 'throws' ? q('.pgp-toolbar .pgp-btn-action') : btn;
+            if (target !== btn) target.focus();
+            dialog.dispatchEvent(new Event('close'));
+            check(mode + ' close', !q('dialog') && focused() === target);
+          }
+          let reject;
+          clipboard({writeText: () => new Promise((_, fail) => { reject = fail; })});
+          btn.click();
+          clipboard({writeText: async () => {}});
+          const summary = q('.pgp-toolbar .pgp-btn-action');
+          summary.click();
+          reject(new Error('superseded'));
+          await Promise.resolve();
+          check('newer action', summary.textContent === 'Copied' && !q('dialog'));
+          clipboard({writeText: () => new Promise((_, fail) => { reject = fail; })});
+          btn.click();
+          handle.update('Result', { compareWith: 'Result', showCopyForLlm:false });
+          reject(new Error('old comparison'));
+          await Promise.resolve();
+          check('stale', !q('dialog') && !q('.pgp-compare .pgp-btn-action'));
+          handle.destroy();
+          host.remove();
+        }
+      } catch(e) { result.error = String(e); }
+      document.getElementById('results').textContent = JSON.stringify(result);
+      </script>`);
+    const dom = await dumpDomWithRetry(chrome, page, dir);
+    const data = JSON.parse(/<pre id="results">([\s\S]*?)<\/pre>/.exec(dom)?.[1] || '{}');
+    assert.equal(Object.keys(data).length, 24, JSON.stringify(data));
+    for (const [name, ok] of Object.entries(data)) assert.equal(ok, true, name);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -145,10 +145,10 @@ export function renderInspector(
   if (timingSec) wrap.appendChild(timingSec);
 
   // Rows & Misestimation
-  const estDir =
+  const estDir = node.rowEstimateNote || (
     node.rowEstimateDirection === 'exact'
       ? 'Exact'
-      : `${node.rowEstimateDirection === 'under' ? 'Underestimated' : 'Overestimated'} ${formatFactor(node.rowEstimateFactor)}`;
+      : `${node.rowEstimateDirection === 'under' ? 'Underestimated' : 'Overestimated'} ${formatFactor(node.rowEstimateFactor)}`);
   const rowsSec = kvSection('Rows and filtering', [
     ['Actual rows / loop', node.actualRows !== undefined ? formatCount(node.actualRows) : undefined],
     ['Total actual rows', parsed.isAnalyze ? formatCount(node.totalActualRows) : undefined],
@@ -296,10 +296,14 @@ export function renderInspector(
     ['One-Time Filter', node.oneTimeFilter],
     ['Window', node.windowDef],
     ['Run Condition', node.runCondition],
+    ['Conflict Filter', node.conflictFilter],
     ['Cache Key', node.cacheKey],
     ['Sort Key', node.sortKey?.join(', ')],
     ['Presorted Key', node.presortedKey?.join(', ')],
     ['Group Key', node.groupKey?.join(', ')],
+    ['Grouping Sets', node.groupingSets?.join(' · ')],
+    ['Relations', node.foreignRelations],
+    ['Remote SQL', node.remoteSql],
     ['Function Call', node.functionCall ?? node.tableFunctionCall],
     ['Output', node.output?.join(', ')],
   ].filter((x): x is [string, string] => Boolean(x[1]));

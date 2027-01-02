@@ -160,6 +160,31 @@ const fullMarkdown = formatForLLM(planInput);
 const nodeMarkdown = formatForLLM(planInput, { nodeId: 'n3' });
 ```
 
+## Compare plans (unreleased)
+
+Build with `npm run build` and open `demo/index.html`. Expand **Paste or compare EXPLAIN plans** and choose **Compare movie samples**, or paste two plans. For repeated runs, put `---` on its own line between plans on each side. All processing stays in the browser.
+
+```ts
+import { comparePlans, formatComparisonForLLM, renderPlan } from 'pgprism';
+
+const comparison = comparePlans(before, after);
+const markdown = formatComparisonForLLM(comparison);
+const handle = renderPlan(container, after, { compareWith: before });
+
+// Use explicit run lists because a single FORMAT JSON plan is already an array.
+handle.update({ runs: afterRuns }, { compareWith: { runs: beforeRuns } });
+handle.update(after, { compareWith: undefined }); // return to one plan
+```
+
+- Inspect **Before** or **After**, or select a change to open its node. `handle.getState().comparisonSide` identifies the active plan. `showCopyForLlm: false` also hides the comparison copy button.
+- **Shared visits** counts shared hits plus reads, expressed in bytes at 8 KiB per visit. **Local visits** counts hits and reads on temporary tables when present. Pages can be visited repeatedly. A dash means a value was unavailable. Check result equivalence separately even if row counts match.
+- Timing uses the reported execution time. With three or more timed runs per side the summary checks whether the observed ranges overlap. This is a descriptive check. Control cache state, load and parameters when collecting plans. Counters and findings come from the middle run by time (upper middle for even samples), when all timings are available. Ties favor the most frequent operator tree, then a deterministic ordering of the tree and parsed plan. With incomplete timing, the same tie-break applies across all runs. If operator trees vary, the panel shows how often the selected shape occurred and keeps timing neutral. Changing only a predicate does not count as a new shape.
+- Expand **Plan changes** for the previous and current predicates, keys, grouping sets and remote SQL, including values that may be sensitive. The comparison Markdown omits those expressions. Expand **Node performance** to inspect matched operators. Rows include all loops. Totals from rounded per-loop averages are approximate. A reported zero for time or rows over multiple loops is treated as unknown. Subtree time and shared visits include child work and must not be summed across nodes. These details are available as `changes[].conditions` and `matches[].metrics` from `comparePlans`.
+- Matching uses the relation, alias, subplan and inputs to each operator. Inner joins can reorder their inputs or switch strategies. Mirrored left and right joins keep the same preserved side. Partition aliases can be renumbered after pruning. The matcher checks the physical table before pairing scans. When an Append has a single family of numbered partition aliases, shared tables can also identify a parent after pruning. This is a heuristic. Check the original plans if aliases, subplan numbers or query semantics changed. Repeated candidates need unique matching predicates and subtrees. **Unpaired nodes** lists ambiguous candidates on each side (`comparison.ambiguous.before` and `comparison.ambiguous.after`). You can inspect them individually. They contribute no node deltas or node-specific finding changes. Statement-level JIT, trigger and missing buffer warnings still compare across both plans.
+- **Still present** means a matching node carries the same warning code. **Before only** and **After only** include nodes unique to one plan. Differences in ANALYZE, COSTS, execution summary, node timing, I/O timing or buffer coverage across runs disable the finding comparison. Inconsistent schema qualification (for example, mixing VERBOSE on and off) also disables structural matching. Metrics remain visible.
+- A successful clipboard write shows **Copied**. If browser permissions or an embedding page block access, **Copy manually** opens with the text selected. Use the device’s Copy command and close the dialog to return to the viewer.
+- Shared hit rate changes use percentage points (pp). A gap of 20 points or more flags possible cache effects.
+
 ## Views and the `BUFFERS`-first default
 
 `metric="auto"` (the default) treats page work as primary:
@@ -184,6 +209,8 @@ You can switch metrics dynamically (`buffers`, `diskReads`, `exclusiveTime`, `in
 - **Node Inspector**: exclusive vs subtree buffer hit ratios, worker tables, clickable **Plan links** to jump directly to `CTE` / `SubPlan` / `InitPlan` targets, and `Copy node`.
 - **Diagnostics**: flags row misestimates (`>= 10x`), filter discards (`>= 80%`), temp spills, lossy bitmaps, index-only heap fetches, worker shortfalls, `Memoize` cache misses, disabled nodes, high JIT share, and missing `BUFFERS`.
 
+The diagnostic list ranks findings within severity by time or buffer share. It distinguishes join filter rejections, expensive triggers and likely deep offsets. Plain `EXPLAIN` can flag **Estimated** repeated probes. Row warnings account for early termination, unavailable bitmap counts, rounded averages and inherited discrepancies. The raw ratio remains available alongside `rowEstimateNote`. For materialized CTEs with several readers, each producer counter is allocated proportionally to the work reported by each executed reader. Individual reader shares are approximate.
+
 ## Supported Postgres 15–19 features
 
 - **Execution model**: parallel `Gather` / `Gather Merge` wall-clock concurrency, lazy `CTE` `InitPlan` accounting, `(never executed)` dimming/filtering, `TIMING OFF`, `COSTS OFF`, and exact 19-digit signed 64-bit `Query Identifier` preservation from JSON strings.
@@ -206,5 +233,7 @@ PGHOST=127.0.0.1 PGUSER=postgres PGPASSWORD=postgres npm run test:psql
 ```
 
 `pgPrism` draws design and Postgres-engineering inspiration from [Dalibo PEV2](https://github.com/dalibo/pev2), [depesz](https://explain.depesz.com/), Datadog query plans, [pgMustard](https://www.pgmustard.com/), and [explain.tensor.ru](https://explain.tensor.ru/), along with JSON-to-text formatting patterns from [Joe (`pgexplain`)](https://gitlab.com/postgres-ai/joe).
+
+[pgwhy](https://github.com/Nebu0528/pgwhy) inspired the diagnostics and comparison workflow. Its CTE regression plan is included under the [MIT license](test/fixtures/pgwhy/LICENSE-MIT).
 
 Apache-2.0 license.

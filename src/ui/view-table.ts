@@ -122,7 +122,7 @@ export function renderTableView(parsed: ParsedExplain, opts: TableViewOpts): HTM
         : 0;
     const exclText = parsed.hasTiming
       ? formatMs(node.exclusiveTimeMs)
-      : node.exclusiveCost.toFixed(1);
+      : node.totalCost === undefined ? '—' : node.exclusiveCost.toFixed(1);
     const hasSplitIo = parsed.hasTiming && parsed.effectiveTotalIoMs > 0 && node.exclusiveTimeMs > 0;
     const denomTime = parsed.effectiveTotalTimeMs || 1;
     const cpuBarPct = hasSplitIo ? Math.min(100, (node.exclusiveCpuMs / denomTime) * 100) : Math.min(100, exclPct);
@@ -159,22 +159,23 @@ export function renderTableView(parsed: ParsedExplain, opts: TableViewOpts): HTM
     const inclCell = h(
       'td',
       { className: `num ${isInclMetric ? heatClass(inclPct) : ''}` },
-      parsed.hasTiming ? formatMs(node.inclusiveTimeMs) : node.inclusiveCost.toFixed(1)
+      parsed.hasTiming ? formatMs(node.inclusiveTimeMs) : node.totalCost === undefined ? '—' : node.inclusiveCost.toFixed(1)
     );
 
     // Rows cell
-    let rowsStr = formatCompactCount(node.totalPlanRows);
+    const estimate = node.planRows === undefined ? '—' : formatCompactCount(node.totalPlanRows);
+    let rowsStr = estimate;
     let rowHeat = '';
     if (parsed.isAnalyze) {
       if (node.neverExecuted) {
-        rowsStr = '0 / ' + formatCompactCount(node.totalPlanRows);
+        rowsStr = '0 / ' + estimate;
       } else {
-        rowsStr = `${formatCompactCount(node.totalActualRows)} / ${formatCompactCount(node.totalPlanRows)}`;
+        rowsStr = `${formatCompactCount(node.totalActualRows)} / ${estimate}`;
         if (isRowMetric) {
           rowHeat = heatClass((node.totalActualRows / (parsed.maxNodeRows || 1)) * 100);
-        } else if (node.rowEstimateFactor >= 100 && (node.totalActualRows >= 100 || node.totalPlanRows >= 100)) {
+        } else if (!node.rowEstimateNote && node.rowEstimateFactor >= 100 && (node.totalActualRows >= 100 || node.totalPlanRows >= 100)) {
           rowHeat = 'pgp-heat-2';
-        } else if (node.rowEstimateFactor >= 10 && (node.totalActualRows >= 100 || node.totalPlanRows >= 100)) {
+        } else if (!node.rowEstimateNote && node.rowEstimateFactor >= 10 && (node.totalActualRows >= 100 || node.totalPlanRows >= 100)) {
           rowHeat = 'pgp-heat-1';
         }
       }
