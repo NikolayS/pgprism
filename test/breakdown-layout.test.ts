@@ -1097,6 +1097,10 @@ test('comparison demo links both plan trees, switches back to single mode and ha
         byId('compareBtn').click();
         result.push(q('.pgp-compare').textContent.includes('3 runs'));
         const firstRun = byId('planInput').value.split('\\n---\\n')[0].trim();
+        const previous = q('.pgp-compare');
+        byId('afterInput').value = 'Result\\n---\\nResult\\nSeq Scan on t';
+        byId('compareBtn').click();
+        result.push(/After run 2: .*---/.test(byId('pasteErr').textContent), previous === q('.pgp-compare'));
         byId('afterInput').value = 'invalid';
         byId('compareBtn').click();
         result.push(!!byId('pasteErr').textContent, !!q('.pgp-compare'));
@@ -1110,6 +1114,20 @@ test('comparison demo links both plan trees, switches back to single mode and ha
         q('.pgp-compare [aria-pressed]').click();
         result.push(handle.getState().metric === 'rows');
         result.push(handle.getState().comparisonSide === 'before');
+        const filtered = 'Seq Scan on t  (actual rows=2 loops=1)\\n  Filter: (name = \\'<b>staff</b>\\')';
+        handle.update(filtered.replace('staff', 'guest'), { compareWith: filtered });
+        q('.pgp-compare summary').click();
+        const condition = q('.pgp-condition');
+        result.push(condition.textContent.includes('<b>staff</b>'), condition.textContent.includes('<b>guest</b>'),
+          !condition.querySelector('b'));
+        const perf = q('.pgp-performance');
+        perf.open = true;
+        perf.dispatchEvent(new Event('toggle'));
+        result.push(perf.textContent.includes('Total rows'), perf.textContent.includes('2 → 2'));
+        for (const side of ['before', 'after']) {
+          perf.querySelector('button[aria-label^="Open ' + side + '"]').click();
+          result.push(handle.getState().comparisonSide === side, perf.open);
+        }
         handle.update(a, { compareWith: undefined });
         result.push(!q('.pgp-compare'), handle.getState().comparisonSide === undefined);
         handle.destroy();
@@ -1120,7 +1138,7 @@ test('comparison demo links both plan trees, switches back to single mode and ha
     writeFileSync(page, demo.replace('</body>', () => check + '</body>'));
     const dom = await dumpDomWithRetry(chrome, page, dir);
     const data = /<pre id="results">([\s\S]*?)<\/pre>/.exec(dom)?.[1];
-    assert.deepEqual(JSON.parse(data || '[]'), Array(24).fill(true));
+    assert.deepEqual(JSON.parse(data || '[]'), Array(35).fill(true));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

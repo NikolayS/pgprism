@@ -163,3 +163,84 @@ test('a cached TEXT run need not print an I/O timing line', () => {
   assert.equal(comparePlans({ runs: [warm, cold] }, warm).comparable, true);
   assert.equal(comparePlans({ runs: [warm, cold] }, head + '  Buffers: shared read=1').comparable, false);
 });
+
+test('rejects concatenated plans, prose and malformed JSON with side and run number', () => {
+  const a = 'Limit  (actual rows=1 loops=1)\r\n  ->  Seq Scan on t  (actual rows=1 loops=1)';
+  const b = 'Result  (cost=0.00..0.01 rows=1 width=4)';
+  for (const invalid of [
+    a + '\n' + b, a + '\r\nExecution Time: 1 ms\r\n\r\n' + b,
+    'Result\nSeq Scan on t', '  Result\n  Seq Scan on t', 'Result\nExecution Time: 1 ms\nExecution Time: 2 ms',
+    'QUERY PLAN\n----\nResult\n(1 row)\nQUERY PLAN\n----\nResult',
+    a + '\n' + JSON.stringify([plan(1)]), 'hello\nworld', 'Sort this\nplease',
+    { Plan: {} }, [plan(1), plan(2)],
+  ]) {
+    assert.throws(() => comparePlans(a, { runs: [a, invalid] }), /After run 2:/);
+  }
+  assert.throws(() => comparePlans(a + '\n' + b, b), /Before run 1: .*---/);
+  assert.equal(comparePlans({ runs: [a, b] }, a).before.count, 2);
+});
+
+test('accepts bare COSTS OFF roots, worker details, conditions and custom costed nodes', () => {
+  for (const input of [
+    'Group\n  Group Key: id\n  ->  Sort\n        Sort Key: id\n        ->  Seq Scan on t',
+    'Parallel Index Only Scan Backward using t_id on t',
+    'Seq Scan on t\n  Filter: (s = \'(cost=1..2 rows=1 width=1)\'::text)',
+    'Gather\n  Workers Planned: 2\n  ->  Parallel Seq Scan on t\n        Worker 0: actual rows=2 loops=1',
+    'Extension Node  (cost=0.00..1.00 rows=1 width=8)',
+    'Update on t\n  Update on t1\n  ->  Seq Scan on t1',
+  ]) assert.deepEqual(comparePlans(input, input).changes, []);
+});
+
+test('tied executions prefer the most common shape and explain variability', () => {
+  const seq = plan(10, 935);
+  const index = { ...seq, Plan: { ...seq.Plan, 'Node Type': 'Index Scan', 'Shared Hit Blocks': 3 } };
+  const k = plan(11, 935);
+  for (const before of [[seq, index, k], [index, seq, k], [k, seq, index]]) {
+    const c = comparePlans({ runs: before }, { runs: [seq, seq, k] });
+    assert.equal(c.before.shapeCount, 2);
+    assert.equal(c.before.representativeShapeCount, 2);
+    assert.equal(c.metrics[1]?.changePercent, 0);
+    assert.deepEqual(c.changes, []);
+    assert.equal(c.timing, 'observed');
+    assert.match(formatComparisonForLLM(c), /Before has 2 plan shapes.*2 of 3 runs/);
+  }
+});
+
+test('reordering same-shape ties and untimed samples preserves all comparison output', () => {
+  const a = plan(1, 100);
+  const b = plan(1, 20);
+  for (const c of [b, { Plan: b.Plan }, { ...b, Plan: { ...b.Plan, 'Node Type': 'Index Scan' } }]) {
+    assert.deepEqual(comparePlans({ runs: [a, c] }, a), comparePlans({ runs: [c, a] }, a));
+  }
+});
+
+test('changed predicates survive access changes and stay out of copied Markdown', () => {
+  const a = 'Seq Scan on orders\n  Filter: (id = 123456)';
+  const b = 'Index Scan using orders_pk on orders\n  Index Cond: (id = 456789)';
+  const c = comparePlans(a, b);
+  assert.equal(c.changes[0]?.reason, 'access');
+  assert.deepEqual(c.changes[0]?.conditions, [
+    { label: 'Filter', before: '(id = 123456)', after: undefined },
+    { label: 'Index Cond', before: undefined, after: '(id = 456789)' },
+  ]);
+  assert.doesNotMatch(formatComparisonForLLM(c), /123456|456789/);
+  assert.equal(comparePlans({ runs: [a, a.replace('123456', '1')] }, b).before.shapeCount, 1);
+});
+
+test('matched operator metrics include all loops and preserve missing observations', () => {
+  const a = 'Seq Scan on t  (actual time=0.01..2.00 rows=3 loops=4)\n  Buffers: shared hit=10 read=2';
+  const b = 'Seq Scan on t  (actual time=0.01..1.00 rows=2 loops=2)\n  Buffers: shared hit=6';
+  const c = comparePlans(a, b);
+  assert.deepEqual(c.changes, []);
+  assert.deepEqual(c.matches[0]?.metrics.map(m => [m.label, m.before, m.after]), [
+    ['Subtree time', 8, 2], ['Shared visits', 12, 6], ['Total rows (approx.)', 12, 4],
+  ]);
+  const rounded = comparePlans(a, 'Seq Scan on t  (actual rows=0.00 loops=536)').matches[0]!.metrics[2]!;
+  assert.equal(rounded.after, undefined);
+  assert.equal(rounded.changePercent, undefined);
+  for (const suffix of ['', ' (never executed)', ' (actual rows=0 loops=1)']) {
+    const rows = comparePlans(a, 'Seq Scan on t' + suffix).matches[0]!.metrics;
+    assert.deepEqual(rows.map(m => m.after), [undefined, undefined, suffix.includes('actual') ? 0 : undefined]);
+  }
+  assert.deepEqual(comparePlans(a, a.replace('on t', 'on public.t')).matches, []);
+});

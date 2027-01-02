@@ -5,7 +5,9 @@ import { formatBlocks, formatCount, formatMs } from './units';
 export type ComparisonSide = 'before' | 'after';
 export interface ComparisonSample {
   count: number;
-  /** The actual run nearest the median execution time, or the first run if any timing is missing. */
+  shapeCount: number;
+  representativeShapeCount: number;
+  /** Upper middle by execution time when all runs have timings. */
   representative: PlanAnalysis;
   time?: { min: number; median: number; max: number };
   differentRows: boolean;
@@ -22,7 +24,18 @@ export interface ComparisonMetric {
   after?: number;
   changePercent?: number;
 }
+export interface ConditionChange {
+  label: string;
+  before?: string;
+  after?: string;
+}
+export interface NodeMatch {
+  before: PlanNode;
+  after: PlanNode;
+  metrics: ComparisonMetric[];
+}
 export interface NodeChange {
+  conditions?: ConditionChange[];
   reason: 'added' | 'removed' | 'moved' | 'conditions' | 'access';
   before?: PlanNode;
   after?: PlanNode;
@@ -35,6 +48,7 @@ export interface PlanComparison {
   summary: string;
   warnings: string[];
   changes: NodeChange[];
+  matches: NodeMatch[];
   comparable: boolean;
   structureComparable: boolean;
   persistent: { before: Diagnostic; after: Diagnostic }[];
@@ -48,16 +62,21 @@ function coverage({ parsed: p }: PlanAnalysis) {
     p.hasBuffers, !!p.plan.buffersRecorded, p.executionTimeMs !== undefined].join(',');
 }
 
-function sample(input: unknown): ComparisonSample {
+// Ordered operators and access paths, independent of counters and predicates.
+function shape(node: PlanNode): unknown[] {
+  return [node.displayTitle, node.subplanName, node.plans.map(shape)];
+}
+
+function sample(input: unknown, side: string): ComparisonSample {
   // FORMAT JSON is itself an array. Require an explicit wrapper for repeated runs.
   const runs = input && typeof input === 'object' && 'runs' in input ? input.runs : [input];
   if (!Array.isArray(runs) || !runs.length) throw new Error('Provide at least one plan per side.');
-  const plans = runs.map(run => {
-    const a = analyzePlan(run);
-    if (Array.isArray(a.parsed.rawJson) && a.parsed.rawJson.length !== 1) {
-      throw new Error('Expected one plan per run. Wrap repeated measurements in { runs: [...] }.');
+  const plans = runs.map((run, i) => {
+    try {
+      return analyzePlan(run);
+    } catch (err) {
+      throw new Error(`${side} run ${i + 1}: ${err instanceof Error ? err.message : err}`);
     }
-    return a;
   });
   let qualification: ComparisonSample['qualification'];
   function inspect(n: PlanNode) {
@@ -80,26 +99,70 @@ function sample(input: unknown): ComparisonSample {
     io.some(a => !!a.parsed.plan.ioTimings !== ioTiming);
   const differentRows = plans.some(a => a.parsed.plan.actualRows !== plans[0]!.parsed.plan.actualRows);
   const ms = (a: PlanAnalysis) => a.parsed.executionTimeMs!;
-  if (!plans.every(a => a.parsed.isAnalyze && Number.isFinite(ms(a)))) {
-    return { count, representative: plans[0]!, differentRows, mixedCoverage, ioTiming, qualification };
-  }
-  plans.sort((a, b) => ms(a) - ms(b));
+  const timed = plans.every(a => a.parsed.isAnalyze && Number.isFinite(ms(a)));
+  if (timed) plans.sort((a, b) => ms(a) - ms(b));
   const i = Math.floor(count / 2);
-  const median = (ms(plans[i]!) + ms(plans[Math.floor((count - 1) / 2)]!)) / 2;
-  return { count, representative: plans[i]!, differentRows, mixedCoverage, ioTiming, qualification,
-    time: { min: ms(plans[0]!), median, max: ms(plans[count - 1]!) } };
+  const middle = plans[i]!;
+  const time = timed ? {
+    min: ms(plans[0]!),
+    median: (ms(middle) + ms(plans[Math.floor((count - 1) / 2)]!)) / 2,
+    max: ms(plans[count - 1]!),
+  } : undefined;
+
+  // Among tied observations prefer the most frequent shape across all runs.
+  // Use parsed values as a final tie-break so paste order cannot change counters.
+  const counts = new Map<string, number>();
+  const candidates = plans.map(plan => {
+    const key = JSON.stringify(shape(plan.parsed.plan));
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    return { plan, key };
+  }).filter(({ plan }) => !timed || ms(plan) === ms(middle));
+  const chosen = candidates.reduce((a, b) => {
+    const frequency = counts.get(a.key)! - counts.get(b.key)!;
+    if (frequency) return frequency > 0 ? a : b;
+    if (a.key !== b.key) return a.key < b.key ? a : b;
+    return JSON.stringify(a.plan.parsed) < JSON.stringify(b.plan.parsed) ? a : b;
+  });
+  return { count, representative: chosen.plan, shapeCount: counts.size,
+    representativeShapeCount: counts.get(chosen.key)!, differentRows, mixedCoverage, ioTiming, qualification, time };
 }
 
-function metrics(before: ComparisonSample, after: ComparisonSample): ComparisonMetric[] {
+function visits(n: PlanNode) {
+  return n.buffersRecorded ? n.buffers.shared.hit + n.buffers.shared.read : undefined;
+}
+
+function metricList() {
   const rows: ComparisonMetric[] = [];
   function add(label: string, unit: ComparisonMetric['unit'], a?: number, b?: number) {
     if (a === undefined && b === undefined) return;
     rows.push({ label, unit, before: a, after: b,
       changePercent: unit !== 'percent' && a && b !== undefined ? (b - a) / a * 100 : undefined });
   }
+  return { rows, add };
+}
+
+function nodeMetrics(a: PlanNode, b: PlanNode) {
+  const { rows, add } = metricList();
+  const time = (n: PlanNode) => !n.neverExecuted && n.actualTotalTime !== undefined && n.actualLoops !== undefined
+    ? n.inclusiveTimeMs : undefined;
+  // EXPLAIN reports rounded per-loop averages. A printed zero across
+  // repeated executions can hide real output, so a −100% delta is unsafe.
+  function total(n: PlanNode) {
+    if (n.neverExecuted || n.actualRows === undefined || n.actualLoops === undefined) return;
+    if (n.actualLoops > 1 && n.actualRows === 0) return;
+    return Math.round(n.totalActualRows);
+  }
+  const repeated = (a.actualLoops ?? 0) > 1 || (b.actualLoops ?? 0) > 1;
+  add('Subtree time', 'ms', time(a), time(b));
+  add('Shared visits', 'blocks', a.neverExecuted ? undefined : visits(a), b.neverExecuted ? undefined : visits(b));
+  add(repeated ? 'Total rows (approx.)' : 'Total rows', 'rows', total(a), total(b));
+  return rows;
+}
+
+function metrics(before: ComparisonSample, after: ComparisonSample): ComparisonMetric[] {
+  const { rows, add } = metricList();
   const a = before.representative.parsed.plan;
   const b = after.representative.parsed.plan;
-  const visits = (n: PlanNode) => n.buffersRecorded ? n.buffers.shared.hit + n.buffers.shared.read : undefined;
   add(before.count + after.count > 2 ? 'Median execution' : 'Execution', 'ms', before.time?.median, after.time?.median);
   const hitRate = (n: PlanNode) => {
     const total = visits(n);
@@ -150,10 +213,24 @@ function identity(n: PlanNode): string {
   return JSON.stringify([n.displayTitle, n.subplanName]);
 }
 
-function conditions(n: PlanNode): string {
-  return JSON.stringify([n.filter, n.joinFilter, n.indexCond, n.hashCond, n.mergeCond,
-    n.recheckCond, n.oneTimeFilter, n.tidCond, n.windowDef, n.runCondition, n.conflictFilter, n.orderBy,
-    n.sortKey, n.presortedKey, n.groupKey, n.cacheKey, n.samplingMethod, n.samplingParameters, n.repeatableSeed]);
+const conditionFields = {
+  filter: 'Filter', joinFilter: 'Join Filter', indexCond: 'Index Cond', hashCond: 'Hash Cond',
+  mergeCond: 'Merge Cond', recheckCond: 'Recheck Cond', oneTimeFilter: 'One-Time Filter',
+  tidCond: 'TID Cond', windowDef: 'Window', runCondition: 'Run Condition', conflictFilter: 'Conflict Filter',
+  orderBy: 'Order By', sortKey: 'Sort Key', presortedKey: 'Presorted Key', groupKey: 'Group Key',
+  cacheKey: 'Cache Key', samplingMethod: 'Sampling Method', samplingParameters: 'Sampling Parameters',
+  repeatableSeed: 'Repeatable Seed',
+};
+
+function conditionChanges(a: PlanNode, b: PlanNode): ConditionChange[] {
+  const changes: ConditionChange[] = [];
+  const text = (v?: string | string[]) => Array.isArray(v) ? v.join(', ') : v;
+  for (const key of Object.keys(conditionFields) as (keyof typeof conditionFields)[]) {
+    if (JSON.stringify(a[key]) !== JSON.stringify(b[key])) {
+      changes.push({ label: conditionFields[key], before: text(a[key]), after: text(b[key]) });
+    }
+  }
+  return changes;
 }
 
 function uniquePositions(nodes: Map<string, PlanNode>) {
@@ -167,6 +244,7 @@ function uniquePositions(nodes: Map<string, PlanNode>) {
 
 function diff(a: PlanAnalysis, b: PlanAnalysis, comparable: boolean) {
   const changes: NodeChange[] = [];
+  const matches: NodeMatch[] = [];
   const matched = new Map<string, string>();
   const left = positions(a.parsed.plan);
   const right = positions(b.parsed.plan);
@@ -187,15 +265,17 @@ function diff(a: PlanAnalysis, b: PlanAnalysis, comparable: boolean) {
     const after = right.get(target)!;
     right.delete(target);
     matched.set(before.id, after.id);
-    if (before.displayTitle !== after.displayTitle) changes.push({ before, after, reason: 'access' });
-    else if (conditions(before) !== conditions(after)) changes.push({ before, after, reason: 'conditions' });
+    matches.push({ before, after, metrics: nodeMetrics(before, after) });
+    const conditions = conditionChanges(before, after);
+    if (before.displayTitle !== after.displayTitle) changes.push({ before, after, reason: 'access', conditions });
+    else if (conditions.length) changes.push({ before, after, reason: 'conditions', conditions });
     else if (path !== target) changes.push({ before, after, reason: 'moved' });
   }
   for (const after of right.values()) changes.push({ after, reason: 'added' });
   // Missing instrumentation must never look like a fixed issue.
   const persistent: PlanComparison['persistent'] = [];
   if (!comparable) {
-    return { changes, persistent, resolved: [], introduced: [] };
+    return { changes, matches, persistent, resolved: [], introduced: [] };
   }
   const introduced = [...b.diagnostics];
   const resolved = a.diagnostics.filter(d => {
@@ -205,15 +285,20 @@ function diff(a: PlanAnalysis, b: PlanAnalysis, comparable: boolean) {
     persistent.push({ before: d, after: introduced.splice(i, 1)[0]! });
     return false;
   });
-  return { changes, persistent, resolved, introduced };
+  return { changes, matches, persistent, resolved, introduced };
 }
 
 export function comparePlans(beforeInput: unknown, afterInput: unknown): PlanComparison {
-  const before = sample(beforeInput);
-  const after = sample(afterInput);
+  const before = sample(beforeInput, 'Before');
+  const after = sample(afterInput, 'After');
   const first = before.representative;
   const second = after.representative;
   const warnings: string[] = [];
+  for (const [side, s] of [['Before', before], ['After', after]] as const) {
+    if (s.shapeCount > 1) {
+      warnings.push(`${side} has ${s.shapeCount} plan shapes. The displayed shape occurred in ${s.representativeShapeCount} of ${s.count} runs.`);
+    }
+  }
   if (before.differentRows || after.differentRows ||
       first.parsed.plan.actualRows !== undefined && second.parsed.plan.actualRows !== undefined &&
       first.parsed.plan.actualRows !== second.parsed.plan.actualRows) {
@@ -240,6 +325,9 @@ export function comparePlans(beforeInput: unknown, afterInput: unknown): PlanCom
   if (!a || !b) {
     timing = 'unavailable';
     summary = 'Execution time unavailable for one or more runs.';
+  } else if (before.shapeCount > 1 || after.shapeCount > 1) {
+    timing = 'observed';
+    summary = 'Plan shapes vary. Timings include different execution strategies.';
   } else if (before.count < 3 || after.count < 3) {
     timing = 'observed';
     summary = 'Observed timings only. Compare at least three runs per side to check for overlap.';
@@ -251,7 +339,7 @@ export function comparePlans(beforeInput: unknown, afterInput: unknown): PlanCom
     summary = `Every after measurement was ${timing} than every before measurement.`;
   }
   const differences = structureComparable ? diff(first, second, comparable)
-    : { changes: [], persistent: [], resolved: [], introduced: [] };
+    : { changes: [], matches: [], persistent: [], resolved: [], introduced: [] };
   return { before, after, timing, summary, warnings, metrics: rows, comparable, structureComparable, ...differences };
 }
 

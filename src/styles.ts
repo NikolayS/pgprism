@@ -183,6 +183,46 @@ export const PGPRISM_CSS = `
   .pgp-persistent button:last-child::before { content: 'After · '; }
 }
 .pgp-change { display: grid; grid-template-columns: 1fr auto 1fr; gap: 8px; align-items: center; }
+.pgp-condition {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 16px;
+  padding: 8px;
+  background: var(--pgp-bg);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.pgp-condition strong { grid-column: 1 / -1; }
+.pgp-condition code { font-family: var(--pgp-mono); white-space: pre-wrap; }
+.pgp-condition span, .pgp-node-metric span:first-child {
+  display: block;
+  color: var(--pgp-ink-soft);
+  font-family: var(--pgp-sans);
+}
+.pgp-performance summary { margin-bottom: 8px; }
+.pgp-matches { max-height: 360px; overflow: auto; }
+.pgp-match {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr));
+  align-items: center;
+  border-top: 1px solid var(--pgp-line);
+  gap: 8px;
+  padding: 8px 0;
+  overflow-wrap: anywhere;
+}
+.pgp-match-links { display: grid; gap: 4px; }
+.pgp-node-metric { font: 12px/1.55 var(--pgp-mono); text-align: right; }
+.pgp-node-metric strong { display: block; }
+@container (max-width: 840px) {
+  .pgp-match { grid-template-columns: 1fr; }
+  .pgp-node-metric { display: flex; gap: 8px; flex-wrap: wrap; }
+  .pgp-node-metric span:first-child { margin-right: auto; }
+}
+@container (max-width: 600px) {
+  .pgp-condition { grid-template-columns: 1fr; }
+}
+.pgp-compare .pgp-match-links button,
 .pgp-compare .pgp-change-list button {
   min-width: 0;
   max-width: 100%;

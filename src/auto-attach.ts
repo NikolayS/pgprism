@@ -1,9 +1,6 @@
 import { parsePlan } from './parser';
 import type { AutoAttachOptions, AutoAttachResult, ThemeMode, ViewMode } from './types';
 
-const PG_OP_RE =
-  /^(?:Parallel |Async )?(?:(?:Seq|Index(?: Only)?|Bitmap (?:Heap|Index)|Tid(?: Range)?|Subquery|CTE|Function|Table Function|Values|WorkTable|Foreign|Custom|Sample) Scan\b|(?:Hash|Merge|Nested Loop)(?: (?:Left|Right|Full|Semi|Anti|Right Semi|Right Anti))? Join\b|(?:Partial |Finalize )?(?:Hash|Group|Mixed)?Aggregate\b|(?:Incremental )?Sort\b|Gather(?: Merge)?\b|(?:Hash)?SetOp\b|(?:Insert|Update|Delete|Merge) on\b|(?:Limit|Materialize|Memoize|Hash|Unique|Append|Merge Append|WindowAgg|Result|ProjectSet|LockRows|ModifyTable)\b)/;
-
 const PG_DETAIL_RE =
   /^(?:Output|Filter|Index Cond|Recheck Cond|Hash Cond|Merge Cond|Join Filter|One-Time Filter|Buffers|Planning Time|Execution Time|Sort Key|Group Key|WAL|I\/O Timings|Workers Planned|Heap Fetches|Index Searches|Buckets|Cache Key):/;
 
@@ -65,7 +62,6 @@ export function isLikelyExplainPlan(raw: string): boolean {
     /\(never executed\)\s*$/.test(first);
 
   if (!hasPlanSuffix) {
-    if (!PG_OP_RE.test(first)) return false;
     if (!lines.slice(1).some((l) => l.startsWith('->  ') || PG_DETAIL_RE.test(l))) return false;
   }
 

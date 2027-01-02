@@ -588,11 +588,14 @@ function parseSettingsLine(line: string): Record<string, string> {
   return out;
 }
 
+const actualRe = /\s+\(actual(?:\s+time=(\d+(?:\.\d+)?)\.\.(\d+(?:\.\d+)?))?\s+rows=(\d+(?:\.\d+)?)\s+loops=(\d+)\)\s*$/;
+const costRe = /\s+\(cost=(\d+(?:\.\d+)?)\.\.(\d+(?:\.\d+)?)\s+rows=(\d+(?:\.\d+)?)\s+width=(\d+)\)\s*$/;
+const neverExecRe = /\s+\(never executed\)\s*$/;
+
 function parseNodeHeader(rawTitle: string, node: PlanNode): void {
   let rest = rawTitle.trim();
 
   // Extract trailing clauses: (cost=...) (actual ...) or (never executed)
-  const neverExecRe = /\s+\(never executed\)\s*$/;
   if (neverExecRe.test(rest)) {
     node.neverExecuted = true;
     node.actualLoops = 0;
@@ -600,7 +603,6 @@ function parseNodeHeader(rawTitle: string, node: PlanNode): void {
     rest = rest.replace(neverExecRe, '');
   }
 
-  const actualRe = /\s+\(actual(?:\s+time=(\d+(?:\.\d+)?)\.\.(\d+(?:\.\d+)?))?\s+rows=(\d+(?:\.\d+)?)\s+loops=(\d+)\)\s*$/;
   const actMatch = actualRe.exec(rest);
   if (actMatch) {
     if (actMatch[1] !== undefined) node.actualStartupTime = Number(actMatch[1]);
@@ -611,7 +613,6 @@ function parseNodeHeader(rawTitle: string, node: PlanNode): void {
     rest = rest.slice(0, actMatch.index);
   }
 
-  const costRe = /\s+\(cost=(\d+(?:\.\d+)?)\.\.(\d+(?:\.\d+)?)\s+rows=(\d+(?:\.\d+)?)\s+width=(\d+)\)\s*$/;
   const costMatch = costRe.exec(rest);
   if (costMatch) {
     node.startupCost = Number(costMatch[1]);
@@ -1118,6 +1119,18 @@ function parseJitTextLines(lines: string[], jit: JitStats): void {
   }
 }
 
+// COSTS OFF can leave a bare operator name. Match whole captions so
+// arbitrary prose doesn't become a node just because it has a second line.
+function bareOperator(title: string): boolean {
+  const name = title.replace(/^(?:Parallel )?(?:Async )?/, '');
+  return /^(?:Seq|Index(?: Only)?|Bitmap (?:Heap|Index)|Tid(?: Range)?|Subquery|CTE|Function|Table Function|Values|WorkTable|Named Tuplestore|Foreign|Custom|Sample) Scan(?: Backward)?(?: \(.+?\))?(?: using .+)?(?: on .+)?$/.test(name) ||
+    /^(?:Foreign )?(?:Insert|Update|Delete|Merge) on .+$/.test(name) ||
+    /^(?:Hash|Merge|Nested Loop)(?: (?:Left|Right|Full|Semi|Anti|Right Semi|Right Anti))? Join$/.test(name) ||
+    /^(?:Partial |Finalize )?(?:Hash|Group|Mixed)?Aggregate$/.test(name) ||
+    /^(?:Hash)?SetOp(?: (?:Intersect|Except)(?: All)?)?$/.test(name) ||
+    /^(?:Nested Loop|Sort|Incremental Sort|Gather|Gather Merge|Limit|Materialize|Memoize|Hash|Unique|Append|Merge Append|WindowAgg|Result|ProjectSet|LockRows|ModifyTable|Group|Recursive Union|BitmapAnd|BitmapOr)$/.test(name);
+}
+
 function parseTextPlan(raw: string): Omit<ParsedExplain, ComputedMetricFields> {
   const lines = stripPsqlDecorations(raw);
   if (lines.length === 0) {
@@ -1130,7 +1143,8 @@ function parseTextPlan(raw: string): Omit<ParsedExplain, ComputedMetricFields> {
   const root = createEmptyNode(`n${counter.n++}`, 0);
   parseNodeHeader(rootLine.trim(), root);
 
-  if (root.nodeType === 'Unknown' || (!rootLine.includes('(cost=') && !rootLine.includes('(actual') && !rootLine.includes('(never executed)') && lines.length === 1 && !/^(Seq|Index|Bitmap|Sort|Hash|Limit|Result|Aggregate|Nested|Merge|Gather|Append|Unique|Subquery|Values|Function|CTE|Materialize|Memoize|WindowAgg|LockRows|ProjectSet|SetOp|Recursive|ModifyTable|Insert|Update|Delete)/i.test(root.nodeType))) {
+  if (root.nodeType === 'Unknown' ||
+      (root.totalCost === undefined && root.actualLoops === undefined && !bareOperator(root.displayTitle))) {
     throw new Error('Input does not look like a valid PostgreSQL EXPLAIN plan');
   }
 
@@ -1144,12 +1158,28 @@ function parseTextPlan(raw: string): Omit<ParsedExplain, ComputedMetricFields> {
   const stack: Frame[] = [{ node: root, nodeIndent: rootIndent }];
   const footerLines: string[] = [];
   let inFooter = false;
+  let seenExecutionTime = false;
 
   for (let i = 1; i < lines.length; i++) {
     const line = lines[i]!;
     const trimmed = line.trim();
     if (!trimmed) continue;
     const indent = line.length - line.trimStart().length;
+
+    // Check even after entering the footer. Otherwise a second statement
+    // can silently replace the first tree's planning and execution times.
+    const execution = trimmed.startsWith('Execution Time:');
+    // A partitioned ModifyTable can list indented targets without arrows.
+    const target = root.nodeType === 'ModifyTable' && indent > rootIndent && !inFooter &&
+      /^(?:Foreign )?(?:Insert|Update|Delete|Merge) on /.test(trimmed);
+    const secondRoot = !trimmed.startsWith('->') && (
+      costRe.test(trimmed) || actualRe.test(trimmed) || neverExecRe.test(trimmed) ||
+      (!target && bareOperator(trimmed)) || /^[\[{]\s*(?:\{|"Plan"|$)/.test(trimmed)
+    );
+    if (secondRoot || trimmed === 'QUERY PLAN' || trimmed === '---' || (execution && seenExecutionTime)) {
+      throw new Error('Multiple plans in one run. Separate plans with --- on its own line or use { runs: [...] }.');
+    }
+    if (execution) seenExecutionTime = true;
 
     if (!inFooter && indent <= rootIndent + 1 && isTopLevelFooterStart(trimmed)) {
       inFooter = true;
@@ -1861,6 +1891,9 @@ function parseJsonExplain(rawInput: string | unknown): Omit<ParsedExplain, Compu
     parsed = rawInput;
   }
 
+  if (Array.isArray(parsed) && parsed.length > 1) {
+    throw new Error('Expected one plan per run. Separate plans with --- on its own line or use { runs: [...] }.');
+  }
   const rootDoc = Array.isArray(parsed) ? parsed[0] : parsed;
   if (!rootDoc || typeof rootDoc !== 'object' || !('Plan' in rootDoc)) {
     throw new Error('Invalid EXPLAIN JSON: missing top-level "Plan" object');
@@ -1871,6 +1904,9 @@ function parseJsonExplain(rawInput: string | unknown): Omit<ParsedExplain, Compu
     throw new Error('Invalid EXPLAIN JSON: "Plan" must be an object');
   }
 
+  if (!str((planObj as JsonObj)['Node Type'])?.trim()) {
+    throw new Error('Invalid EXPLAIN JSON: missing root Node Type');
+  }
   const plan = parseJsonNode(planObj as JsonObj, 0, { n: 0 });
   const planningTimeMs = num(doc['Planning Time']);
   const executionTimeMs = num(doc['Execution Time']);

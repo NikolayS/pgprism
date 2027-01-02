@@ -54,15 +54,52 @@ export function renderComparisonPanel(
     for (const d of c.introduced) list.appendChild(h('div', null, 'After only · ', finding('after', d)));
     for (const d of c.resolved) list.appendChild(h('div', null, 'Before only · ', finding('before', d)));
   }
-  for (const { before, after, reason } of c.changes) {
-    list.appendChild(h('div', { className: 'pgp-change' },
+  for (const { before, after, reason, conditions } of c.changes) {
+    const row = h('div', { className: 'pgp-change' },
       before ? link('before', before.id, before.displayTitle) : h('span', null, 'Added'),
-      reason === 'conditions' ? 'Conditions' : reason === 'moved' ? 'Moved' : reason === 'access' ? 'Access' : '→', after ? link('after', after.id, after.displayTitle) : h('span', null, 'Removed')));
+      reason === 'conditions' ? 'Conditions' : reason === 'moved' ? 'Moved' : reason === 'access' ? 'Access' : '→', after ? link('after', after.id, after.displayTitle) : h('span', null, 'Removed'));
+    for (const change of conditions ?? []) {
+      const value = (side: ComparisonSide) => h('div', null,
+        h('span', null, side === 'before' ? 'Before' : 'After'),
+        h('code', null, change[side] ?? '—'));
+      row.appendChild(h('div', { className: 'pgp-condition' },
+        h('strong', null, change.label), value('before'), value('after')));
+    }
+    list.appendChild(row);
   }
   if (list.childElementCount) {
     details.appendChild(list);
     root.appendChild(details);
   } else if (c.structureComparable) root.appendChild(h('div', { className: 'pgp-compare-note' }, 'No structural changes detected.'));
+
+  const measured = c.matches.filter(match => match.metrics.length);
+  if (measured.length) {
+    const nodes = h('div', { className: 'pgp-matches' });
+    const performance = h('details', { className: 'pgp-performance' },
+      h('summary', null, `Node performance (${measured.length} matched)`),
+      h('div', { className: 'pgp-compare-note' },
+        'Before → after. Time and shared visits include children. Rows include all loops. ' +
+        'A dash means unavailable, including rounded zeros across multiple loops.'),
+      nodes);
+    // Avoid rendering hundreds of controls for large plans until requested.
+    performance.addEventListener('toggle', () => {
+      if (!performance.open || nodes.childElementCount) return;
+      for (const { before, after, metrics } of measured) {
+        const pair = h('div', { className: 'pgp-match' },
+          h('div', { className: 'pgp-match-links' },
+            link('before', before.id, `Before · ${before.displayTitle}`),
+            link('after', after.id, `After · ${after.displayTitle}`)));
+        for (const m of metrics) {
+          pair.appendChild(h('div', { className: 'pgp-node-metric' },
+            h('span', null, m.label),
+            h('span', null, `${formatMetric(m, 'before')} → ${formatMetric(m, 'after')}`),
+            h('strong', null, formatChange(m))));
+        }
+        nodes.appendChild(pair);
+      }
+    });
+    root.appendChild(performance);
+  }
 
   const controls = h('div', { className: 'pgp-compare-head', role: 'group', 'aria-label': 'Plan to inspect' },
     h('strong', null, 'Inspect plan'));
