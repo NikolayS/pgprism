@@ -13,16 +13,31 @@ function significantError(n: PlanNode): boolean {
     (n.totalActualRows >= 100 || n.totalPlanRows >= 100 || n.pctExclusiveTime >= 2);
 }
 
-// Repeated estimates at consecutive levels often describe one error. Keep
-// opposite directions and errors amplified by another order of magnitude.
-function inheritedError(n: PlanNode): boolean {
-  return n.plans.some(c => !c.subplanName && significantError(c) &&
-    c.rowEstimateDirection === n.rowEstimateDirection &&
-    (errorFactor(c) === errorFactor(n) || errorFactor(c) * 10 > errorFactor(n)));
+// Compare against the last reported error in each chain. Several modest
+// increases can compound into a large new discrepancy at a later join.
+function rowErrors(root: PlanNode) {
+  const report = new Set<PlanNode>();
+  function visit(n: PlanNode): number {
+    let inherited = 0;
+    for (const child of n.plans) {
+      const factor = visit(child);
+      if (!child.subplanName && child.rowEstimateDirection === n.rowEstimateDirection) {
+        inherited = Math.max(inherited, factor);
+      }
+    }
+    if (!significantError(n)) return 0;
+    const factor = errorFactor(n);
+    if (inherited === factor || inherited * 10 > factor) return inherited;
+    report.add(n);
+    return factor;
+  }
+  visit(root);
+  return report;
 }
 
 export function diagnosePlan(parsed: ParsedExplain): Diagnostic[] {
   const out: Diagnostic[] = [];
+  const estimates = rowErrors(parsed.plan);
   let seq = 0;
   const impact = new Map<string, number>();
   const add = (d: Omit<Diagnostic, 'id'>, weight = impact.get(d.nodeId) ?? 0) => {
@@ -50,7 +65,7 @@ export function diagnosePlan(parsed: ParsedExplain): Diagnostic[] {
     }
 
     // 2. Row estimation mismatch (>= 10x on meaningful nodes)
-    if (parsed.isAnalyze && significantError(node) && !inheritedError(node)) {
+    if (parsed.isAnalyze && estimates.has(node)) {
       const dir = node.rowEstimateDirection === 'under' ? 'underestimated' : 'overestimated';
       const factor = errorFactor(node);
       const rounded = node.rowEstimateLowerBound !== undefined;
@@ -316,7 +331,8 @@ export function diagnosePlan(parsed: ParsedExplain): Diagnostic[] {
         code: 'slow-trigger',
         title: `Trigger ${t.constraintName ?? t.name} took ${formatMs(t.timeMs)} (${pct.toFixed(0)}%)`,
         detail: `${formatCompactCount(t.calls)} calls${t.relation ? ` on ${t.relation}` : ''}.` +
-          (t.constraintName ? ' For foreign keys, check indexes on the referencing columns.' : ''),
+          (t.constraintName && ['Delete', 'Update'].includes(parsed.plan.operation ?? parsed.plan.nodeType)
+            ? ' For foreign keys on the referenced table, check indexes on the referencing columns.' : ''),
         nodeId: parsed.plan.id,
         nodeTitle: parsed.plan.displayTitle,
         metric: t.constraintName ?? t.name,

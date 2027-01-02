@@ -19,7 +19,7 @@ export function renderComparisonPanel(
   const body = h('tbody');
   for (const m of c.metrics) {
     const uncertain = m.unit === 'ms' && c.timing !== 'lower' && c.timing !== 'higher';
-    const trend = uncertain || m.unit === 'rows' || m.unit === 'percent' || m.before === undefined || m.after === undefined || m.before === m.after
+    const trend = uncertain || m.unit === 'cost' || m.unit === 'rows' || m.unit === 'percent' || m.before === undefined || m.after === undefined || m.before === m.after
       ? '' : m.after < m.before ? 'down' : 'up';
     body.appendChild(h('tr', null, h('th', { scope: 'row' }, m.label),
       h('td', null, formatMetric(m, 'before')), h('td', null, formatMetric(m, 'after')),
@@ -49,7 +49,7 @@ export function renderComparisonPanel(
     }
     for (const { before, after } of c.persistent) {
       list.appendChild(h('div', { className: 'pgp-persistent' },
-        'Still present · ', finding('before', before), ' → ', finding('after', after)));
+        h('span', null, 'Still present'), finding('before', before), h('span', { className: 'pgp-arrow' }, '→'), finding('after', after)));
     }
     for (const d of c.introduced) list.appendChild(h('div', null, 'After only · ', finding('after', d)));
     for (const d of c.resolved) list.appendChild(h('div', null, 'Before only · ', finding('before', d)));
@@ -57,12 +57,12 @@ export function renderComparisonPanel(
   for (const { before, after, reason } of c.changes) {
     list.appendChild(h('div', { className: 'pgp-change' },
       before ? link('before', before.id, before.displayTitle) : h('span', null, 'Added'),
-      reason === 'conditions' ? 'Conditions' : reason === 'moved' ? 'Moved' : '→', after ? link('after', after.id, after.displayTitle) : h('span', null, 'Removed')));
+      reason === 'conditions' ? 'Conditions' : reason === 'moved' ? 'Moved' : reason === 'access' ? 'Access' : '→', after ? link('after', after.id, after.displayTitle) : h('span', null, 'Removed')));
   }
   if (list.childElementCount) {
     details.appendChild(list);
     root.appendChild(details);
-  } else root.appendChild(h('div', { className: 'pgp-compare-note' }, 'No plan changes detected.'));
+  } else if (c.structureComparable) root.appendChild(h('div', { className: 'pgp-compare-note' }, 'No structural changes detected.'));
 
   const controls = h('div', { className: 'pgp-compare-head', role: 'group', 'aria-label': 'Plan to inspect' },
     h('strong', null, 'Inspect plan'));

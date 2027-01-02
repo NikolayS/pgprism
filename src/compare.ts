@@ -10,6 +10,8 @@ export interface ComparisonSample {
   time?: { min: number; median: number; max: number };
   differentRows: boolean;
   mixedCoverage: boolean;
+  /** Schema qualification seen on relation nodes across the sample. */
+  qualification?: 'qualified' | 'unqualified' | 'mixed';
 }
 export interface ComparisonMetric {
   label: string;
@@ -32,6 +34,7 @@ export interface PlanComparison {
   warnings: string[];
   changes: NodeChange[];
   comparable: boolean;
+  structureComparable: boolean;
   persistent: { before: Diagnostic; after: Diagnostic }[];
   /** Findings only seen before. Unmatched nodes may also account for these differences. */
   resolved: Diagnostic[];
@@ -54,17 +57,26 @@ function sample(input: unknown): ComparisonSample {
     }
     return a;
   });
+  let qualification: ComparisonSample['qualification'];
+  function inspect(n: PlanNode) {
+    if (n.relationName) {
+      const current = n.schema ? 'qualified' : 'unqualified';
+      qualification = qualification && qualification !== current ? 'mixed' : current;
+    }
+    n.plans.forEach(inspect);
+  }
+  plans.forEach(p => inspect(p.parsed.plan));
   const count = plans.length;
   const mixedCoverage = plans.some(a => coverage(a) !== coverage(plans[0]!));
   const differentRows = plans.some(a => a.parsed.plan.actualRows !== plans[0]!.parsed.plan.actualRows);
   const ms = (a: PlanAnalysis) => a.parsed.executionTimeMs!;
   if (!plans.every(a => a.parsed.isAnalyze && Number.isFinite(ms(a)))) {
-    return { count, representative: plans[0]!, differentRows, mixedCoverage };
+    return { count, representative: plans[0]!, differentRows, mixedCoverage, qualification };
   }
   plans.sort((a, b) => ms(a) - ms(b));
   const i = Math.floor(count / 2);
   const median = (ms(plans[i]!) + ms(plans[Math.floor((count - 1) / 2)]!)) / 2;
-  return { count, representative: plans[i]!, differentRows, mixedCoverage,
+  return { count, representative: plans[i]!, differentRows, mixedCoverage, qualification,
     time: { min: ms(plans[0]!), median, max: ms(plans[count - 1]!) } };
 }
 
@@ -79,7 +91,10 @@ function metrics(before: ComparisonSample, after: ComparisonSample): ComparisonM
   const b = after.representative.parsed.plan;
   const visits = (n: PlanNode) => n.buffersRecorded ? n.buffers.shared.hit + n.buffers.shared.read : undefined;
   add(before.count + after.count > 2 ? 'Median execution' : 'Execution', 'ms', before.time?.median, after.time?.median);
-  const hitRate = (n: PlanNode) => visits(n) ? 100 * n.buffers.shared.hit / visits(n)! : undefined;
+  const hitRate = (n: PlanNode) => {
+    const total = visits(n);
+    return total ? 100 * n.buffers.shared.hit / total : undefined;
+  };
   add('Shared visits (hits + reads)', 'blocks', visits(a), visits(b));
   add('Shared hit rate', 'percent', hitRate(a), hitRate(b));
   add('Shared reads', 'blocks', a.buffersRecorded ? a.buffers.shared.read : undefined, b.buffersRecorded ? b.buffers.shared.read : undefined);
@@ -199,8 +214,13 @@ export function comparePlans(beforeInput: unknown, afterInput: unknown): PlanCom
   if (hits?.before !== undefined && hits.after !== undefined && Math.abs(hits.before - hits.after) >= 20) {
     warnings.push('Shared hit rates differ by at least 20 percentage points. Cache state may affect timings.');
   }
-  const comparable = !before.mixedCoverage && !after.mixedCoverage && coverage(first) === coverage(second);
-  if (!comparable) warnings.push('Measurement coverage differs. Diagnostic changes are unavailable.');
+  const structureComparable = before.qualification !== 'mixed' && after.qualification !== 'mixed' &&
+    (!before.qualification || !after.qualification || before.qualification === after.qualification);
+  if (!structureComparable) {
+    warnings.push('Schema qualification differs. Use the same VERBOSE setting to compare nodes and findings.');
+  }
+  const comparable = structureComparable && !before.mixedCoverage && !after.mixedCoverage && coverage(first) === coverage(second);
+  if (structureComparable && !comparable) warnings.push('Measurement coverage differs. Diagnostic changes are unavailable.');
   const a = before.time;
   const b = after.time;
   let timing: PlanComparison['timing'];
@@ -218,7 +238,9 @@ export function comparePlans(beforeInput: unknown, afterInput: unknown): PlanCom
     timing = b.max < a.min ? 'lower' : 'higher';
     summary = `Every after measurement was ${timing} than every before measurement.`;
   }
-  return { before, after, timing, summary, warnings, metrics: rows, comparable, ...diff(first, second, comparable) };
+  const differences = structureComparable ? diff(first, second, comparable)
+    : { changes: [], persistent: [], resolved: [], introduced: [] };
+  return { before, after, timing, summary, warnings, metrics: rows, comparable, structureComparable, ...differences };
 }
 
 export function formatMetric(row: ComparisonMetric, side: ComparisonSide): string {
@@ -258,9 +280,9 @@ export function formatComparisonForLLM(c: PlanComparison): string {
     out.push(`| ${m.label} | ${formatMetric(m, 'before')} | ${formatMetric(m, 'after')} | ${formatChange(m)} |`);
   }
   const label = (n?: PlanNode) => n ? `${n.id} ${n.displayTitle}` : '—';
-  out.push('', '## Plan changes');
+  if (c.structureComparable) out.push('', '## Plan changes');
   for (const x of c.changes) out.push(`- ${x.reason}: ${label(x.before)} → ${label(x.after)}`);
-  if (!c.changes.length) out.push('No structural changes detected.');
+  if (c.structureComparable && !c.changes.length) out.push('No structural changes detected.');
   for (const { before, after } of c.persistent) {
     out.push(`- Still present: ${before.title} (${before.nodeTitle}) → ${after.title} (${after.nodeTitle})`);
   }

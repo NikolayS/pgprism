@@ -174,6 +174,14 @@ export const PGPRISM_CSS = `
 .pgp-compare summary { color: var(--pgp-blue); cursor: pointer; font-weight: 500; }
 .pgp-change-list { max-height: 360px; overflow: auto; padding: 6px 0; }
 .pgp-change-list > div { padding: 3px 0; }
+.pgp-persistent { display: flex; gap: 6px; align-items: center; }
+.pgp-persistent > span { flex-shrink: 0; }
+@container (max-width: 600px) {
+  .pgp-persistent { align-items: stretch; flex-direction: column; }
+  .pgp-persistent .pgp-arrow { display: none; }
+  .pgp-persistent button::before { content: 'Before · '; font-weight: 600; }
+  .pgp-persistent button:last-child::before { content: 'After · '; }
+}
 .pgp-change { display: grid; grid-template-columns: 1fr auto 1fr; gap: 8px; align-items: center; }
 .pgp-compare .pgp-change-list button {
   min-width: 0;

@@ -167,3 +167,31 @@ test('rounded zero still supports a lower bound on large overestimates', () => {
   assert.deepEqual(findings(node('Limit', 1, 0, scan)), []);
   assert.deepEqual(findings({ ...scan, 'Plan Rows': 4 }), []);
 });
+
+test('a possible EXISTS InitPlan may stop, but a hashed SubPlan reads its input under LIMIT', () => {
+  const scan = node('Seq Scan', 100000, 1);
+  for (const name of ['InitPlan 1 (returns $0)', 'InitPlan exists_1']) {
+    const init = { ...scan, 'Parent Relationship': 'InitPlan', 'Subplan Name': name };
+    assert.deepEqual(findings(node('Result', 1, 1, init)), []);
+  }
+  const sub = { ...scan, 'Parent Relationship': 'SubPlan', 'Subplan Name': 'SubPlan any_1' };
+  const outer = { ...node('Seq Scan', 10, 1, sub), Filter: '(NOT (ANY (id = (hashed SubPlan any_1).col1)))' };
+  assert.deepEqual(findings(node('Limit', 1, 1, outer)).map(d => d.code), ['row-misestimate']);
+  assert.deepEqual(findings({ ...outer, Filter: '(SubPlan any_1)' }), []);
+});
+
+test('join errors that compound past another order of magnitude are reported again', () => {
+  let plan = node('Seq Scan', 1, 100);
+  for (const rows of [800, 7000, 60000, 500000]) {
+    plan = node('Hash Join', 1, rows, plan, node('Seq Scan', 1, 1));
+  }
+  assert.deepEqual(findings(plan).map(d => d.metric).sort(), ['100×', '500,000×', '7,000×']);
+});
+
+test('inserting a child row does not prompt for an index on the child foreign key', () => {
+  const txt = `Insert on items  (actual time=0.000..1.000 rows=0 loops=1)
+Trigger for constraint items_fk: time=10.000 calls=3
+Execution Time: 12.000 ms`;
+  const trigger = analyzePlan(txt).diagnostics.find(d => d.code === 'slow-trigger');
+  assert.doesNotMatch(trigger!.detail, /referencing columns/);
+});

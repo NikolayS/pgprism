@@ -131,3 +131,17 @@ test('changed window conditions are visible even when operators stay the same', 
   assert.deepEqual(c.changes.map(x => x.reason), ['conditions']);
   assert.ok(c.before.representative.parsed.plan.plans[0]?.rowEstimateNote?.includes('early'));
 });
+
+test('mixed schema qualification cannot imply changed scans or findings', () => {
+  const a = 'Seq Scan on orders  (cost=0.00..100.00 rows=1000 width=4) (actual rows=1 loops=1)';
+  const b = a.replace('orders', 'public.orders');
+  for (const c of [comparePlans(a, b), comparePlans(b, a), comparePlans({ runs: [a, b] }, a),
+    comparePlans({ runs: [a, b] }, { runs: [b, a] })]) {
+    assert.equal(c.structureComparable, false);
+    assert.equal(c.comparable, false);
+    assert.deepEqual(c.changes, []);
+    assert.match(formatComparisonForLLM(c), /VERBOSE/);
+    assert.doesNotMatch(formatComparisonForLLM(c), /Before only|After only|No structural changes/);
+  }
+  assert.equal(comparePlans(b, b.replace('public.', 'other.')).changes.length, 2);
+});

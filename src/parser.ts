@@ -1476,11 +1476,14 @@ function deductCteWork(producer: PlanNode, scans: PlanNode[]) {
   deduct((io?.totalReadMs ?? 0) + (io?.totalWriteMs ?? 0),
     n => n.exclusiveIoMs, (n, v) => n.exclusiveIoMs = v);
   for (const group of ['shared', 'local', 'temp'] as const) {
-    const keys = group === 'temp' ? ['read', 'written'] as const : ['hit', 'read', 'dirtied', 'written'] as const;
-    for (const key of keys) {
-      const counter = (b: BufferStats) => b[group] as Partial<BufferStats['shared']>;
-      deduct(counter(producer.buffers)[key]!, n => counter(n.exclusiveBuffers)[key]!,
-        (n, v) => counter(n.exclusiveBuffers)[key] = v, true);
+    for (const key of ['read', 'written'] as const) {
+      deduct(producer.buffers[group][key], n => n.exclusiveBuffers[group][key],
+        (n, v) => n.exclusiveBuffers[group][key] = v, true);
+    }
+    if (group === 'temp') continue;
+    for (const key of ['hit', 'dirtied'] as const) {
+      deduct(producer.buffers[group][key], n => n.exclusiveBuffers[group][key],
+        (n, v) => n.exclusiveBuffers[group][key] = v, true);
     }
   }
   for (const scan of scans) finishExclusive(scan);
@@ -1515,14 +1518,25 @@ function partialInputs(root: PlanNode, readers: Map<PlanNode, PlanNode[]>) {
     // These operators consume all input before returning their first row.
     if (n.nodeType === 'Sort' || n.nodeType === 'Hash' ||
         (n.nodeType === 'Aggregate' && ['Plain', 'Hashed'].includes(n.strategy ?? ''))) return;
-    for (const child of n.plans) if (child.parentRelationship !== 'InitPlan') mark(child);
+    for (const child of n.plans) {
+      if (child.parentRelationship !== 'InitPlan' && child.parentRelationship !== 'SubPlan') mark(child);
+    }
   }
   function visit(n: PlanNode) {
     for (const child of n.plans) {
       const probe = child.parentRelationship === 'Inner' && n.nodeType === 'Nested Loop' &&
         (n.innerUnique || n.joinType === 'Semi' || n.joinType === 'Anti');
-      if (child.parentRelationship !== 'InitPlan' && (n.nodeType === 'Limit' ||
-          n.nodeType === 'Merge Join' || n.runCondition || probe || child.parentRelationship === 'SubPlan')) {
+      if (child.parentRelationship === 'InitPlan') {
+        // Pre-19 numeric InitPlan names don't reveal EXISTS. Returning exactly
+        // one row from a many-row input is consistent with an existence check.
+        if (/^InitPlan (?:\d+\b|exists_)/.test(child.subplanName ?? '') && child.actualRows === 1) mark(child);
+      } else if (child.parentRelationship === 'SubPlan') {
+        // A hashed SubPlan drains its input before probing, even under LIMIT.
+        const expr = [n.filter, n.joinFilter, n.indexCond, n.oneTimeFilter, ...(n.output ?? [])].join(' ');
+        const hashed = Array.from(expr.matchAll(/\bhashed\s+(SubPlan\s+\w+)\b/g))
+          .some(m => m[1] === child.subplanName);
+        if (!hashed) mark(child);
+      } else if (n.nodeType === 'Limit' || n.nodeType === 'Merge Join' || n.runCondition || probe) {
         mark(child);
       }
       visit(child);
